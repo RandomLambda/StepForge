@@ -1165,16 +1165,28 @@ def _planar_only_edges(sf, face_refs):
 
 
 def _register_edge_hints(sf, face_ref, deflection, edge_hints, max_edge=None):
+    """Merge one face's straight-edge spacing hints into `edge_hints` (the
+    shortest spacing wins)."""
+    for edge_ref, width in _face_edge_hints(sf, face_ref, deflection,
+                                            max_edge).items():
+        prev = edge_hints.get(edge_ref)
+        if prev is None or width < prev:
+            edge_hints[edge_ref] = width
+
+
+def _face_edge_hints(sf, face_ref, deflection, max_edge=None):
+    """`{edge_ref: cell_width}` for one cylinder or cone face: its straight
+    edges spaced like its interior grid; `{}` for any other face."""
     face = sf.get(face_ref)
     if face is None:
-        return
+        return {}
     surf_ref = face.params[2]
     surface = T.build_surface(sf, surf_ref)
     # B-spline faces get no hint: densifying their boundary edges measured
     # worse every time (a new boundary point that lies slightly off a fitted
     # surface can invert to a wrong (u, v) and fold the boundary ring).
     if not isinstance(surface, (G.Cylinder, G.Cone)):
-        return
+        return {}
     bounds_refs = face.params[1]
     tmp_cache = {}
     all_u = []
@@ -1208,12 +1220,12 @@ def _register_edge_hints(sf, face_ref, deflection, edge_hints, max_edge=None):
             all_u.append(u)
             all_v.append(v)
     if not line_edge_refs or not all_u:
-        return
+        return {}
     if surface.periodic_u:
         all_u = T._unwrap(all_u, surface.period_u)
     u_extent = max(all_u) - min(all_u)
     if u_extent <= 1e-9:
-        return
+        return {}
     r = surface.r if isinstance(surface, G.Cylinder) else surface.r_ref
     r = max(abs(r), 1e-6)
     nu = G._angular_cells(u_extent, r, deflection)
@@ -1221,10 +1233,7 @@ def _register_edge_hints(sf, face_ref, deflection, edge_hints, max_edge=None):
     # the interior grid has at most MAX_AXIAL_CELLS cells along the axis
     # (`Cylinder.grid_cells`): spacing the straight edges the same way
     cell_width = max(cell_width, (max(all_v) - min(all_v)) / G.MAX_AXIAL_CELLS)
-    for edge_ref in line_edge_refs:
-        prev = edge_hints.get(edge_ref)
-        if prev is None or cell_width < prev:
-            edge_hints[edge_ref] = cell_width
+    return dict.fromkeys(line_edge_refs, cell_width)
 
 
 def _all_points_extent(sf: StepFile):
@@ -1448,12 +1457,91 @@ def _quick_bbox_longest_edge(sf: StepFile) -> float:
 MIN_FACES_FOR_POOL = 48
 
 
+def _worker_file(state):
+    """The parsed file in a worker: inherited from the parent when the worker
+    was forked (`state["sf"]`), else parsed here."""
+    sf = state.get("sf")
+    if sf is None:
+        sf = parse_file(state["path"])
+        sf.angle_scale = state["angle_scale"]
+    return sf
+
+
+def _min_merge(into, hints):
+    """Merge `{edge_ref: width}` into `into`, the shortest width winning."""
+    for e, w in hints.items():
+        prev = into.get(e)
+        if prev is None or w < prev:
+            into[e] = w
+
+
+def _edge_hints_job(state):
+    """Worker-side factory (see `workers.serve`): the straight-edge spacing
+    hints of a batch of faces per call (one face is too little work for one
+    message), merged as in `iter_convert_step`. Returns plain data only."""
+    sf = _worker_file(state)
+
+    def run(face_refs):
+        T.take_unsupported()
+        hints: dict[int, float] = {}
+        for face_ref in face_refs:
+            try:
+                found = _face_edge_hints(sf, face_ref, state["deflection"],
+                                         state["max_edge"])
+            except Exception:  # noqa: BLE001, S112 - a face without hints is tessellated without them
+                continue
+            _min_merge(hints, {int(e): float(w) for e, w in found.items()})
+        unsup = {k: {int(i) for i in ids} for k, ids in T.take_unsupported().items()}
+        return hints, unsup
+    return run
+
+
+def _edge_hints_pooled(sf, face_refs, deflection, max_edge, debug, debug_log,
+                       max_workers, batch=256):
+    """Generator: the edge-hint pass on forked worker processes, which inherit
+    the parsed file. Yields `(frac, msg)`; returns `(hints, unsupported)`, or
+    None without fork or if the workers failed (the caller then runs the
+    sequential loop). The merge is a minimum per edge, so the result does not
+    depend on how the faces are split. Spawned workers would each parse the
+    file first, which costs more than this pass saves, so there is no spawn
+    retry here."""
+    if not W.supports_fork():
+        return None
+    refs = [int(r) for r in face_refs]
+    total = len(refs)
+    batches = [refs[i:i + batch] for i in range(0, total, batch)]
+    n = W.worker_count(max_workers, len(batches))
+    state = {"sf": sf, "deflection": deflection, "max_edge": max_edge}
+    hints: dict[int, float] = {}
+    unsupported: dict[tuple[str, str], set] = {}
+    done = 0
+    msg = f"Preparing edge hints: {total} face(s) on {n} core(s)..."
+    try:
+        with W.WorkerPool("convert:_edge_hints_job", state, n,
+                          start_method="fork") as pool:
+            for out in pool.imap(batches):
+                if out is not None:
+                    i, (found, unsup) = out
+                    _min_merge(hints, found)
+                    for k, ids in unsup.items():
+                        unsupported.setdefault(k, set()).update(ids)
+                    done += len(batches[i])
+                    msg = f"Preparing edge hints: {done}/{total} face(s)..."
+                yield 0.02 + 0.03 * (done / total), msg
+    except Exception:  # noqa: BLE001 - any worker failure means "run single-core"
+        if debug:
+            import traceback
+            debug_log("[StepForge] parallel edge hints failed, falling back "
+                      f"to single-core:\n{traceback.format_exc()}")
+        return None
+    return hints, unsupported
+
+
 def _tessellate_job(state):
-    """Worker-side factory (see `workers.serve`): parse the file once, then
-    tessellate one face per call. Mirrors the sequential per-face code in
-    `iter_convert_step`. Returns plain data only."""
-    sf = parse_file(state["path"])
-    sf.angle_scale = state["angle_scale"]
+    """Worker-side factory (see `workers.serve`): get the parsed file (see
+    `_worker_file`), then tessellate one face per call. Mirrors the sequential
+    per-face code in `iter_convert_step`. Returns plain data only."""
+    sf = _worker_file(state)
 
     def run(face_ref):
         T.take_unsupported()
@@ -1486,40 +1574,49 @@ def _tessellate_pooled(path, sf, face_refs, deflection, max_edge, edge_hints,
     falls back to the sequential path). Faces are independent of each other
     (`edge_hints` is complete before any is dispatched and a shared edge is
     always sampled in its own fixed direction), so the output equals the
-    sequential one; the welding stays sequential in the caller."""
+    sequential one; the welding stays sequential in the caller.
+
+    Where fork is available (`workers.supports_fork`) the workers are forked
+    and inherit the parsed file instead of each parsing it again; if that
+    fails, the pool is retried with spawned workers."""
     refs = [int(r) for r in face_refs]
     total = len(refs)
     n = W.worker_count(max_workers, total)
-    state = {"path": path, "angle_scale": sf.angle_scale,
-             "deflection": deflection, "max_edge": max_edge, "debug": debug,
-             "flat_max_edge": flat_max_edge,
-             "edge_hints": {int(k): float(v) for k, v in edge_hints.items()}}
-    results: dict[int, tuple] = {}
-    unsupported: dict[tuple[str, str], set] = {}
-    done = 0
-    msg = f"Tessellating {total} face(s) on {n} core(s)..."
-    try:
-        with W.WorkerPool("convert:_tessellate_job", state, n) as pool:
-            for out in pool.imap(refs):
-                if out is not None:
-                    i, (verts3d, tris, msgs, unsup) = out
-                    results[refs[i]] = (verts3d, tris)
-                    if debug:
-                        for m in msgs:
-                            debug_log(m)
-                    for k, ids in unsup.items():
-                        unsupported.setdefault(k, set()).update(ids)
-                    done += 1
-                    msg = (f"Tessellating {total} face(s) on {n} core(s): "
-                           f"{done}/{total}")
-                yield 0.05 + 0.9 * (done / total), msg
-    except Exception:  # noqa: BLE001 - any worker failure means "run single-core"
-        if debug:
-            import traceback
-            debug_log("[StepForge] parallel tessellation failed, falling back "
-                      f"to single-core:\n{traceback.format_exc()}")
-        return None
-    return results, unsupported
+    base = {"path": path, "angle_scale": sf.angle_scale,
+            "deflection": deflection, "max_edge": max_edge, "debug": debug,
+            "flat_max_edge": flat_max_edge,
+            "edge_hints": {int(k): float(v) for k, v in edge_hints.items()}}
+    methods = ("fork", "spawn") if W.supports_fork() else ("spawn",)
+    for method in methods:
+        state = dict(base, sf=sf) if method == "fork" else base
+        results: dict[int, tuple] = {}
+        unsupported: dict[tuple[str, str], set] = {}
+        done = 0
+        msg = f"Tessellating {total} face(s) on {n} core(s)..."
+        try:
+            with W.WorkerPool("convert:_tessellate_job", state, n,
+                              start_method=method) as pool:
+                for out in pool.imap(refs):
+                    if out is not None:
+                        i, (verts3d, tris, msgs, unsup) = out
+                        results[refs[i]] = (verts3d, tris)
+                        if debug:
+                            for m in msgs:
+                                debug_log(m)
+                        for k, ids in unsup.items():
+                            unsupported.setdefault(k, set()).update(ids)
+                        done += 1
+                        msg = (f"Tessellating {total} face(s) on {n} core(s): "
+                               f"{done}/{total}")
+                    yield 0.05 + 0.9 * (done / total), msg
+        except Exception:  # noqa: BLE001 - any worker failure means "next method, then single-core"
+            if debug:
+                import traceback
+                debug_log(f"[StepForge] parallel tessellation ({method}) "
+                          f"failed:\n{traceback.format_exc()}")
+            continue
+        return results, unsupported
+    return None
 
 
 def convert_step(src, deflection: float = 0.05, scale: float | None = None,
@@ -1657,24 +1754,40 @@ def iter_convert_step(src, deflection: float = 0.05,
         for e in _planar_only_edges(sf, all_face_refs):
             edge_hints[e] = math.inf
     n_hint_faces = len(all_face_refs)
-    for i, fref in enumerate(all_face_refs):
-        try:
-            _register_edge_hints(sf, fref, deflection, edge_hints, max_edge)
-        except Exception:  # noqa: BLE001, S110 - a face without hints is tessellated without them
-            pass
-        yield (0.02 + 0.03 * ((i + 1) / max(n_hint_faces, 1)),
-               f"Preparing edge hints: {i + 1}/{n_hint_faces} face(s)...")
+    use_pool = (parallel and isinstance(src, (str, os.PathLike))
+                and n_hint_faces >= MIN_FACES_FOR_POOL)
+    pooled_hints = None
+    if use_pool:
+        pooled_hints = yield from _edge_hints_pooled(
+            sf, all_face_refs, deflection, max_edge, debug, debug_log,
+            max_workers)
+    hint_unsupported: dict[tuple[str, str], set] = {}
+    if pooled_hints is not None:
+        found, hint_unsupported = pooled_hints
+        _min_merge(edge_hints, found)
+    else:
+        for i, fref in enumerate(all_face_refs):
+            try:
+                _register_edge_hints(sf, fref, deflection, edge_hints, max_edge)
+            except Exception:  # noqa: BLE001, S110 - a face without hints is tessellated without them
+                pass
+            yield (0.02 + 0.03 * ((i + 1) / max(n_hint_faces, 1)),
+                   f"Preparing edge hints: {i + 1}/{n_hint_faces} face(s)...")
 
-    unsupported: dict[tuple[str, str], set] = {}
+    # Curve types the workers met while hinting; the sequential loop leaves
+    # them in the module-level tally instead.
+    unsupported: dict[tuple[str, str], set] = {
+        k: set(v) for k, v in hint_unsupported.items()}
     failed_faces: list[int] = []
     face_results = None
-    if (parallel and isinstance(src, (str, os.PathLike))
-            and len(all_face_refs) >= MIN_FACES_FOR_POOL):
+    if use_pool:
         pooled = yield from _tessellate_pooled(
             os.fspath(src), sf, all_face_refs, deflection, max_edge,
             edge_hints, debug, debug_log, flat_max_edge, max_workers)
         if pooled is not None:
-            face_results, unsupported = pooled
+            face_results, tess_unsupported = pooled
+            for k, ids in tess_unsupported.items():
+                unsupported.setdefault(k, set()).update(ids)
 
     failed_set: set = set()
     for name, face_refs, matrix in plan:

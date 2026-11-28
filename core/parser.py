@@ -323,9 +323,16 @@ class StepFile:
 
     # --- lookup helpers -----------------------------------------------------
     def get(self, ref) -> Instance | None:
+        # An inline typed value (`NULL_STYLE(.NULL.)`, `LENGTH_MEASURE(25.4)`)
+        # is parsed as an Instance(id=-1): it already is the entity asked for.
+        if isinstance(ref, Instance):
+            return ref
         if ref is None or isinstance(ref, Derived):
             return None
-        return self.instances.get(int(ref))
+        try:
+            return self.instances.get(int(ref))
+        except (TypeError, ValueError):
+            return None     # a malformed reference resolves to nothing
 
     def of_type(self, *names: str) -> list[Instance]:
         names = set(names)

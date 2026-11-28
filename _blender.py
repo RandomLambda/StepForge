@@ -18,9 +18,10 @@ from bpy.props import (
     CollectionProperty,
     EnumProperty,
     FloatProperty,
+    IntProperty,
     StringProperty,
 )
-from bpy.types import Operator
+from bpy.types import AddonPreferences, Operator
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from gpu_extras.batch import batch_for_shader
 
@@ -159,6 +160,29 @@ def _prewarm(context):
         workers.prewarm()
 
 
+class STEPFORGE_AddonPreferences(AddonPreferences):
+    bl_idname = __package__
+
+    worker_processes: IntProperty(
+        name="Worker Processes",
+        description=("How many processes tessellate and fit faces in parallel "
+                     "on large files. 0 chooses automatically (all logical "
+                     "CPUs but one)"),
+        default=0, min=0, max=workers.MAX_WORKERS)
+
+    def draw(self, context):
+        self.layout.prop(self, "worker_processes")
+
+
+def _preferred_workers():
+    """The "Worker Processes" preference, or None for automatic."""
+    try:
+        n = bpy.context.preferences.addons[__package__].preferences.worker_processes
+    except (KeyError, AttributeError):
+        return None
+    return int(n) if n > 0 else None
+
+
 def _run_job(name, state, make_messages=None):
     """Start the job `name` of `core/jobs.py`; returns `(task, in_background)`.
 
@@ -169,6 +193,8 @@ def _run_job(name, state, make_messages=None):
     state = dict(state)
     options = dict(state.get("options") or {})
     state["options"] = options
+    if "parallel" in options:
+        options["max_workers"] = _preferred_workers()
     if not bpy.app.background and bpy.context.window is not None and _can_use_workers():
         if "parallel" in options:
             options["parallel"] = True
@@ -1169,6 +1195,7 @@ def _menu_export(self, context):
 
 
 _classes = (
+    STEPFORGE_AddonPreferences,
     STEPFORGE_OT_import,
     STEPFORGE_FH_import,
     STEPFORGE_OT_export,

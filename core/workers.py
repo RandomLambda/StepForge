@@ -1,9 +1,11 @@
 """Background processes: a task process for a whole import/export, and a small
 pool of worker processes for the per-face tessellation inside it.
 
-Real OS processes via `multiprocessing` (never `threading`), always started
-with the 'spawn' method: a fresh interpreter that imports only this
-Blender-free package, never Blender's process state. Blender's own process
+Real OS processes via `multiprocessing` (never `threading`), started with the
+'spawn' method: a fresh interpreter that imports only this Blender-free
+package, never Blender's process state. (On Linux a task process forks its
+pool workers instead, see `supports_fork`; that copies the task process,
+never Blender.) Blender's own process
 therefore never runs the heavy work and never competes with it for the GIL;
 it only polls for messages.
 
@@ -31,6 +33,7 @@ import importlib
 import multiprocessing
 import multiprocessing.connection
 import os
+import platform
 import runpy
 import time
 import traceback
@@ -50,14 +53,30 @@ class WorkerError(RuntimeError):
     """A background process died, failed to start, or reported an error."""
 
 
+_in_task_process = False     # set by `serve_task`
+
+
+def supports_fork() -> bool:
+    """True where pool workers are forked, so they inherit the task process's
+    parsed file instead of each parsing it again: only inside a task process
+    (never fork Blender itself, with its threads and GPU state) and only on
+    Linux. macOS offers fork too, but its system libraries are not fork-safe
+    (Python defaults to spawn there); Windows has no fork."""
+    try:
+        return (_in_task_process and platform.system() == "Linux"
+                and "fork" in multiprocessing.get_all_start_methods())
+    except Exception:  # noqa: BLE001 - any lookup failure just means "no"
+        return False
+
+
 def worker_count(requested=None, n_jobs=None) -> int:
-    """Pool size: `requested` if given, else half the logical CPUs (capped), so
-    that Blender's own threads always have cores to run on; never more than
-    `n_jobs` and never less than 1."""
+    """Pool size: `requested` (the add-on's "Worker Processes" preference) if
+    given, else all logical CPUs but one (capped), which stays free for
+    Blender's window; never more than `n_jobs` and never less than 1."""
     if requested and requested > 0:
         n = int(requested)
     else:
-        n = max(1, min((os.cpu_count() or 2) // 2, MAX_WORKERS))
+        n = max(1, min((os.cpu_count() or 2) - 1, MAX_WORKERS))
     if n_jobs is not None:
         n = max(1, min(n, n_jobs))
     return n
@@ -139,6 +158,8 @@ def serve_task(job: str, state, conn) -> None:
     its return value as `("result", value)`. A failure is sent as
     `("error", traceback text)`. With `job` None it is a standby process: it
     waits for `("job", job, state)` first."""
+    global _in_task_process
+    _in_task_process = True
     _lower_priority()
     inbox = Inbox(conn)
     try:
@@ -313,10 +334,12 @@ def close_standby() -> None:
 
 class WorkerPool:
     """`n` worker processes running one job. Use as a context manager (or
-    call `close`); leaving early terminates the workers."""
+    call `close`); leaving early terminates the workers. With `start_method`
+    "fork" (see `supports_fork`) `state` is inherited, never pickled, so it
+    may hold objects of this package."""
 
-    def __init__(self, job: str, state, n: int):
-        ctx = multiprocessing.get_context("spawn")
+    def __init__(self, job: str, state, n: int, start_method: str = "spawn"):
+        ctx = multiprocessing.get_context(start_method)
         self._procs = []
         self._conns = []
         try:
