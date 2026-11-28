@@ -964,6 +964,10 @@ def _bowyer_watson(points, super_scale=20):
     circumcircle's bounding box overlaps, so a new point only tests the
     triangles registered under its own cell. Falls back to a full scan on the
     rare cell miss.
+
+    Only cells that still hold a point to insert are registered into: nobody
+    reads the others, and on the rings of a face (points along curves) most
+    cells of a circumcircle's box are empty.
     """
     n = len(points)
     if n < 3:
@@ -983,18 +987,8 @@ def _bowyer_watson(points, super_scale=20):
     pts.append((midx + dmax, midy - dmax))
     i0, i1, i2 = n, n + 1, n + 2
 
-    def circum(a, b, c):
-        ax, ay = pts[a]
-        bx, by = pts[b]
-        cx, cy = pts[c]
-        d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
-        if abs(d) < 1e-20:
-            return None
-        ux = ((ax*ax+ay*ay)*(by-cy) + (bx*bx+by*by)*(cy-ay) + (cx*cx+cy*cy)*(ay-by)) / d
-        uy = ((ax*ax+ay*ay)*(cx-bx) + (bx*bx+by*by)*(ax-cx) + (cx*cx+cy*cy)*(bx-ax)) / d
-        r2 = (ax-ux)**2 + (ay-uy)**2
-        return (ux, uy, r2)
-
+    floor = math.floor
+    sqrt = math.sqrt
     cell = 2.0 * max(dx, dy) / max(1.0, math.sqrt(n)) or 1.0
     # Only the n real points are looked up in the grid, and all lie in
     # [minx,maxx]x[miny,maxy]. Clamping registration to that box (+1 cell
@@ -1002,44 +996,49 @@ def _bowyer_watson(points, super_scale=20):
     # registering itself into tens of thousands of grid cells.
     gminx, gmaxx = minx - cell, maxx + cell
     gminy, gmaxy = miny - cell, maxy + cell
+    base_i, base_j = floor(gminx / cell), floor(gminy / cell)
+    cells = [[None] * (floor(gmaxy / cell) - base_j + 1)
+             for _ in range(floor(gmaxx / cell) - base_i + 1)]
 
-    def cell_of(x, y):
-        return (math.floor(x / cell), math.floor(y / cell))
+    # The cell of every point, and the last point to be inserted into it.
+    point_cell = []
+    last_in_cell = {}
+    for ip in range(n):
+        px, py = pts[ip]
+        ci, cj = floor(px / cell) - base_i, floor(py / cell) - base_j
+        point_cell.append((ci, cj))
+        last_in_cell[(ci, cj)] = ip
+        if cells[ci][cj] is None:
+            cells[ci][cj] = set()
 
-    def cells_for_bbox(cx, cy, r):
-        bx0 = max(cx - r, gminx)
-        bx1 = min(cx + r, gmaxx)
-        by0 = max(cy - r, gminy)
-        by1 = min(cy + r, gmaxy)
-        if bx0 > bx1 or by0 > by1:
-            return
-        gi0, gi1 = math.floor(bx0 / cell), math.floor(bx1 / cell)
-        gj0, gj1 = math.floor(by0 / cell), math.floor(by1 / cell)
-        for gi in range(gi0, gi1 + 1):
-            for gj in range(gj0, gj1 + 1):
-                yield (gi, gj)
-
-    grid = {}
-    circ = {}
+    info = {}
 
     def add_tri(t):
-        c = circum(*t)
-        circ[t] = c
-        if c is not None:
-            cx, cy, r2 = c
-            r = math.sqrt(max(r2, 0.0))
-            for k in cells_for_bbox(cx, cy, r):
-                grid.setdefault(k, set()).add(t)
-
-    def remove_tri(t):
-        c = circ.pop(t, None)
-        if c is not None:
-            cx, cy, r2 = c
-            r = math.sqrt(max(r2, 0.0))
-            for k in cells_for_bbox(cx, cy, r):
-                s = grid.get(k)
-                if s is not None:
-                    s.discard(t)
+        a, b, c = t
+        ax, ay = pts[a]
+        bx, by = pts[b]
+        cx, cy = pts[c]
+        d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+        if abs(d) < 1e-20:
+            info[t] = None
+            return
+        ux = ((ax*ax+ay*ay)*(by-cy) + (bx*bx+by*by)*(cy-ay) + (cx*cx+cy*cy)*(ay-by)) / d
+        uy = ((ax*ax+ay*ay)*(cx-bx) + (bx*bx+by*by)*(ax-cx) + (cx*cx+cy*cy)*(bx-ax)) / d
+        r2 = (ax-ux)**2 + (ay-uy)**2
+        r = sqrt(max(r2, 0.0))
+        bx0 = max(ux - r, gminx)
+        bx1 = min(ux + r, gmaxx)
+        by0 = max(uy - r, gminy)
+        by1 = min(uy + r, gmaxy)
+        if bx0 > bx1 or by0 > by1:
+            registered = []
+        else:
+            j0, j1 = floor(by0 / cell) - base_j, floor(by1 / cell) - base_j + 1
+            registered = [s for col in cells[floor(bx0 / cell) - base_i:floor(bx1 / cell) - base_i + 1]
+                          for s in col[j0:j1] if s is not None]
+            for s in registered:
+                s.add(t)
+        info[t] = (ux, uy, r2, registered)
 
     tris = set()
     t0 = (i0, i1, i2)
@@ -1048,32 +1047,33 @@ def _bowyer_watson(points, super_scale=20):
 
     for ip in range(n):
         px, py = pts[ip]
-        candidates = grid.get(cell_of(px, py))
+        ci, cj = point_cell[ip]
+        candidates = cells[ci][cj]
         bad = []
         if candidates:
             for t in candidates:
-                if t not in tris:
-                    continue
-                c = circ.get(t)
-                if c is None:
-                    continue
+                c = info[t]
                 if (px - c[0]) ** 2 + (py - c[1]) ** 2 <= c[2] + 1e-12:
                     bad.append(t)
         if not bad:
             for t in tris:
-                c = circ.get(t)
+                c = info.get(t)
                 if c is None:
                     continue
                 if (px - c[0]) ** 2 + (py - c[1]) ** 2 <= c[2] + 1e-12:
                     bad.append(t)
         edges = {}
-        for t in bad:
-            for e in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
-                key = tuple(sorted(e))
+        for a, b, c in bad:
+            for key in ((a, b) if a < b else (b, a),
+                        (b, c) if b < c else (c, b),
+                        (c, a) if c < a else (a, c)):
                 edges[key] = edges.get(key, 0) + 1
         for t in bad:
             tris.discard(t)
-            remove_tri(t)
+            for s in info.pop(t)[3]:
+                s.discard(t)
+        if last_in_cell[(ci, cj)] == ip:
+            cells[ci][cj] = None
         for (a, b), cnt in edges.items():
             if cnt == 1:
                 nt = (a, b, ip)
@@ -2290,7 +2290,9 @@ def _tri_metrics_3d(xyz, a, b, c, ratio_threshold):
     ny = uz * vx - ux * vz
     nz = ux * vy - uy * vx
     area = 0.5 * (nx * nx + ny * ny + nz * nz) ** 0.5
-    maxe = max(_edge_len3(xyz, a, b), _edge_len3(xyz, b, c), _edge_len3(xyz, c, a))
+    maxe = max(((ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2) ** 0.5,
+               ((bx - cx) ** 2 + (by - cy) ** 2 + (bz - cz) ** 2) ** 0.5,
+               ((cx - ax) ** 2 + (cy - ay) ** 2 + (cz - az) ** 2) ** 0.5)
     if maxe < 1e-12:
         return area, 0.0, False
     if area < 1e-6 * maxe * maxe:

@@ -25,12 +25,15 @@ class Mesh:
 
     def add_triangles(self, verts3d, tris, weld, face_id=0):
         idx_map = {}
-        for i, v in enumerate(verts3d):
-            key = (round(v[0] * weld), round(v[1] * weld), round(v[2] * weld))
+        # Python floats: `round` on a NumPy scalar goes through the array
+        # machinery, far slower than on a float, and this runs once per vertex.
+        rows = np.asarray(verts3d, dtype=float).reshape(-1, 3).tolist()
+        for i, (x, y, z) in enumerate(rows):
+            key = (round(x * weld), round(y * weld), round(z * weld))
             gi = self._global.get(key)
             if gi is None:
                 gi = len(self.verts)
-                self.verts.append((float(v[0]), float(v[1]), float(v[2])))
+                self.verts.append((x, y, z))
                 self._global[key] = gi
             idx_map[i] = gi
         for (a, b, c) in tris:
@@ -1468,6 +1471,9 @@ def _tessellate_job(state):
                 msgs.append(f"[StepForge] face {face_ref}: raised an exception, "
                             f"skipped:\n{traceback.format_exc()}")
         unsup = {k: {int(i) for i in ids} for k, ids in T.take_unsupported().items()}
+        if verts3d is not None:
+            # One array travels far faster than a list of small arrays.
+            verts3d = np.asarray(verts3d, dtype=float).reshape(-1, 3)
         return verts3d, tris, msgs, unsup
     return run
 
@@ -1692,7 +1698,7 @@ def iter_convert_step(src, deflection: float = 0.05,
                             import traceback
                             debug_log(f"[StepForge] face {fref}: raised an exception, "
                                       f"skipped:\n{traceback.format_exc()}")
-                if verts3d and tris:
+                if verts3d is not None and len(verts3d) and tris:
                     base.add_triangles(verts3d, tris, weld, face_id=fref)
                     if debug:
                         surf_ref = sf.get(fref).params[2]

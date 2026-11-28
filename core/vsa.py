@@ -79,33 +79,43 @@ def partition(verts: np.ndarray, faces, face_idx: Sequence[int], k: int,
         seeds_local = [local[s] for s in seeds if s in local][:k]
     proxy_n = normals[seeds_local].copy()
 
+    # The flood runs on plain lists and floats: its inner step is a heap push
+    # per neighbour, and NumPy scalars would cost more than the arithmetic.
+    normals_l = normals.tolist()
+    area_l = area.tolist()
+    adj_l = [[local[nb] for nb in adj[f]] for f in face_idx]
+
     labels = np.full(n, -1, dtype=np.int64)
     for _ in range(max(iterations, 1)):
-        labels[:] = -1
+        lab = [-1] * n
+        proxy_l = proxy_n.tolist()
         heap = []
         for r, s in enumerate(seeds_local):
-            labels[s] = r
-            for nb in adj[face_idx[s]]:
-                j = local[nb]
-                heapq.heappush(heap, (_dist(normals[j], area[j], proxy_n[r]),
-                                      j, r))
+            lab[s] = r
+            px, py, pz = proxy_l[r]
+            for j in adj_l[s]:
+                nx, ny, nz = normals_l[j]
+                dx, dy, dz = nx - px, ny - py, nz - pz
+                heapq.heappush(heap, (area_l[j] * (dx * dx + dy * dy + dz * dz), j, r))
         while heap:
             _e, j, r = heapq.heappop(heap)
-            if labels[j] != -1:
+            if lab[j] != -1:
                 continue
-            labels[j] = r
-            for nb in adj[face_idx[j]]:
-                m = local[nb]
-                if labels[m] == -1:
-                    heapq.heappush(heap, (_dist(normals[m], area[m], proxy_n[r]),
-                                          m, r))
+            lab[j] = r
+            px, py, pz = proxy_l[r]
+            for m in adj_l[j]:
+                if lab[m] == -1:
+                    nx, ny, nz = normals_l[m]
+                    dx, dy, dz = nx - px, ny - py, nz - pz
+                    heapq.heappush(heap, (area_l[m] * (dx * dx + dy * dy + dz * dz), m, r))
         # any triangle no seed could reach (a disconnected island) starts its
         # own region rather than being dropped
         for j in range(n):
-            if labels[j] == -1:
-                labels[j] = len(proxy_n)
+            if lab[j] == -1:
+                lab[j] = len(proxy_n)
                 proxy_n = np.vstack([proxy_n, normals[j][None, :]])
                 seeds_local.append(j)
+        labels[:] = lab
 
         # refit each proxy to its region, and re-seed it at its best triangle
         changed = False
@@ -132,11 +142,6 @@ def partition(verts: np.ndarray, faces, face_idx: Sequence[int], k: int,
             out.append(members)
     out.sort(key=len, reverse=True)
     return out
-
-
-def _dist(normal, a, proxy_n) -> float:
-    d = normal - proxy_n
-    return float(a * (d @ d))
 
 
 def _dist_many(normals, areas, proxy_n) -> np.ndarray:

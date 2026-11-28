@@ -152,6 +152,13 @@ class _InProcessTask:
         self._gen.close()
 
 
+def _prewarm(context):
+    """Start the background process now, while the file dialog is open: it then
+    has imported NumPy and the converter by the time the job is started."""
+    if not bpy.app.background and context.window is not None and _can_use_workers():
+        workers.prewarm()
+
+
 def _run_job(name, state, make_messages=None):
     """Start the job `name` of `core/jobs.py`; returns `(task, in_background)`.
 
@@ -166,7 +173,7 @@ def _run_job(name, state, make_messages=None):
         if "parallel" in options:
             options["parallel"] = True
         try:
-            return workers.TaskProcess(f"jobs:{name}", state), True
+            return workers.start_task(f"jobs:{name}", state), True
         except Exception:  # noqa: BLE001 - no process available: run in Blender instead
             print("[StepForge] Could not start the background process; running in "
                   "Blender (the window stays responsive only between steps):\n"
@@ -223,6 +230,10 @@ class _ModalWork:
     _work = None
     _timer = None
     _draw_handle = None
+
+    def invoke(self, context, event):
+        _prewarm(context)
+        return super().invoke(context, event)
 
     def _begin(self, context, work):
         """Start `work`, a generator yielding `(frac_0_1, message)` (or None
@@ -1172,6 +1183,7 @@ def register():
 
 
 def unregister():
+    workers.close_standby()
     bpy.types.TOPBAR_MT_file_export.remove(_menu_export)
     bpy.types.TOPBAR_MT_file_import.remove(_menu_import)
     for c in reversed(_classes):

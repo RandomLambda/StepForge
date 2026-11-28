@@ -475,10 +475,7 @@ def _loop_area3(loop, verts):
         return 0.0
     pts = verts[loop]
     c = pts.mean(axis=0)
-    total = np.zeros(3)
-    n = len(pts)
-    for i in range(n):
-        total += np.cross(pts[i] - c, pts[(i + 1) % n] - c)
+    total = _fit.sum_rows(np.cross(pts - c, np.roll(pts, -1, axis=0) - c))
     return 0.5 * float(np.linalg.norm(total))
 
 
@@ -959,10 +956,7 @@ def _still_on_source(verts, faces, group, fit_obj, tolerance, max_checks=400):
 
 def _orient_plane(fit_obj, verts, faces, group):
     """Point a source plane's normal the way its triangles face."""
-    n = np.zeros(3)
-    for t in group:
-        a, b, c = faces[t]
-        n += np.cross(verts[b] - verts[a], verts[c] - verts[a])
+    n = _fit.sum_rows(_fit.triangle_cross(verts, faces, group))
     if float(np.dot(n, fit_obj.normal)) < 0:
         fit_obj.normal = -fit_obj.normal
     return fit_obj

@@ -43,6 +43,7 @@ MAX_WORKERS = 32
 _IN_FLIGHT = 3           # items handed to one worker ahead of its results
 _POLL_SECONDS = 0.01     # how long an idle poll waits for a result
 _PROGRESS_SECONDS = 0.05  # a task sends progress at most this often
+STANDBY_SECONDS = 300     # an idle standby process ends itself after this long
 
 
 class WorkerError(RuntimeError):
@@ -136,10 +137,20 @@ def serve_task(job: str, state, conn) -> None:
     """Task process main loop (called from `__main__.py`): run the generator
     `factory(state, inbox)` and send everything it yields to the parent, then
     its return value as `("result", value)`. A failure is sent as
-    `("error", traceback text)`."""
+    `("error", traceback text)`. With `job` None it is a standby process: it
+    waits for `("job", job, state)` first."""
     _lower_priority()
     inbox = Inbox(conn)
     try:
+        if job is None:
+            # Standby (see `prewarm`): importing this package has loaded every
+            # module a job needs; wait for the job, or end if nobody sends one.
+            if not conn.poll(STANDBY_SECONDS):
+                return
+            msg = conn.recv()
+            if msg[0] != "job":
+                return
+            job, state = msg[1], msg[2]
         mod, _, name = job.partition(":")
         make = getattr(importlib.import_module(f"{__package__}.{mod}"), name)
         conn.send(("ready",))
@@ -189,9 +200,11 @@ class TaskProcess:
     that is already there, or None, and never waits for the job; `send()`
     writes a message to it. The job's messages are plain tuples:
     ("ready",), ("progress", fraction, text), job-specific ones, then
-    ("result", value) or ("error", traceback text)."""
+    ("result", value) or ("error", traceback text). `job` None starts an idle
+    standby process, which `start_task` hands a job to later."""
 
-    def __init__(self, job: str, state):
+    def __init__(self, job: str | None, state):
+        self._born = time.monotonic()
         ctx = multiprocessing.get_context("spawn")
         parent, child = ctx.Pipe()
         self._conn = parent
@@ -227,6 +240,22 @@ class TaskProcess:
         except OSError as exc:
             raise WorkerError("the background process ended unexpectedly") from exc
 
+    def _standing_by(self) -> bool:
+        """True while this idle process is alive and not about to end because
+        it waited too long."""
+        return (self._proc is not None and self._proc.is_alive()
+                and time.monotonic() - self._born < STANDBY_SECONDS - 30)
+
+    def _hand_over(self, job: str, state) -> bool:
+        """Give this idle standby process its job; False if it cannot take it."""
+        if not self._standing_by():
+            return False
+        try:
+            self._conn.send(("job", job, state))
+        except OSError:
+            return False
+        return True
+
     def close(self) -> None:
         """Stop the process if it still runs. Its pool workers notice the
         closed pipe and end by themselves."""
@@ -240,6 +269,46 @@ class TaskProcess:
         with contextlib.suppress(OSError):
             self._conn.close()
         _live_tasks.discard(self)
+
+
+_standby: TaskProcess | None = None
+
+
+def prewarm() -> None:
+    """Start an idle task process now. Starting a process costs a second or
+    two, nearly all of it importing NumPy and this package; a caller that
+    knows a job will follow soon (a file dialog just opened) pays that while
+    the user is busy, and `start_task` then finds the process ready. It ends
+    by itself if no job comes."""
+    global _standby
+    if _standby is not None:
+        if _standby._standing_by():
+            return
+        _standby.close()
+    try:
+        _standby = TaskProcess(None, None)
+    except Exception:  # noqa: BLE001 - no standby: the job starts its own process
+        _standby = None
+
+
+def start_task(job: str, state) -> TaskProcess:
+    """A `TaskProcess` running `job`: the standby process from `prewarm` if
+    there is a usable one, else a new process."""
+    global _standby
+    task, _standby = _standby, None
+    if task is not None:
+        if task._hand_over(job, state):
+            return task
+        task.close()
+    return TaskProcess(job, state)
+
+
+def close_standby() -> None:
+    """Stop an unused standby process (add-on unregister)."""
+    global _standby
+    task, _standby = _standby, None
+    if task is not None:
+        task.close()
 
 
 class WorkerPool:

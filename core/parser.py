@@ -281,40 +281,32 @@ def _parse_rhs(body: str) -> Instance:
 # Statement splitting
 # ---------------------------------------------------------------------------
 
+_QUOTE_OR_SEMICOLON = re.compile(r"[';]")
+
+
 def _split_statements(data: str):
     """Yield raw statements from a DATA body, splitting on ';' but not inside
-    quoted strings."""
-    buf = []
+    quoted strings (a doubled quote inside a string is an escaped quote)."""
+    start = 0
     in_str = False
-    i = 0
-    n = len(data)
-    while i < n:
-        c = data[i]
-        if in_str:
-            buf.append(c)
-            if c == "'":
-                if i + 1 < n and data[i + 1] == "'":
-                    buf.append("'")
-                    i += 2
-                    continue
+    escaped = -1        # index of the second quote of a doubled pair
+    for m in _QUOTE_OR_SEMICOLON.finditer(data):
+        i = m.start()
+        if i == escaped:
+            continue
+        if data[i] == "'":
+            if not in_str:
+                in_str = True
+            elif data.startswith("'", i + 1):
+                escaped = i + 1
+            else:
                 in_str = False
-            i += 1
-            continue
-        if c == "'":
-            in_str = True
-            buf.append(c)
-            i += 1
-            continue
-        if c == ";":
-            stmt = "".join(buf).strip()
+        elif not in_str:
+            stmt = data[start:i].strip()
             if stmt:
                 yield stmt
-            buf = []
-            i += 1
-            continue
-        buf.append(c)
-        i += 1
-    tail = "".join(buf).strip()
+            start = i + 1
+    tail = data[start:].strip()
     if tail:
         yield tail
 

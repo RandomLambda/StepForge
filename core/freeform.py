@@ -330,12 +330,9 @@ def region_frame(verts, faces, region):
     `fit._orthonormal_basis`), so a loop wound counter-clockwise around the
     outward normal stays counter-clockwise in (u, v) and the writer can keep
     `ADVANCED_FACE`'s sense flag `.T.`."""
-    acc = np.zeros(3)
-    for f in region:
-        a, b, c = faces[f]
-        # un-normalized cross product = 2 * area * unit normal, i.e. already
-        # area-weighted
-        acc += np.cross(verts[b] - verts[a], verts[c] - verts[a])
+    # un-normalized cross product = 2 * area * unit normal, i.e. already
+    # area-weighted
+    acc = _fit.sum_rows(_fit.triangle_cross(verts, faces, region))
     n = float(np.linalg.norm(acc))
     if n < 1e-14:
         return None
@@ -357,27 +354,38 @@ def _facet_samples(verts, faces, region, spacing, min_edge=0.0):
                      np.linalg.norm(P[:, 0] - P[:, 2], axis=1)], axis=1)
     longest = edge.argmax(axis=1)
     area2 = np.linalg.norm(np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]), axis=1)
-    pts, tri, wts = [], [], []
-    for t in np.nonzero(edge.max(axis=1) > max(spacing, min_edge))[0]:
-        k = int(longest[t])
-        base = float(edge[t, k])
-        rows = max(1, math.ceil(area2[t] / base / spacing - 1e-9))
-        s = np.arange(rows) / rows          # rows parallel to the long edge
-        m = np.maximum(1, np.ceil((1.0 - s) * base / spacing - 1e-9).astype(np.int64))
-        row = np.repeat(np.arange(rows), m + 1)
-        first = np.repeat(np.cumsum(m + 1) - (m + 1), m + 1)
-        q = (np.arange(len(row)) - first) / m[row]
-        keep = ~((row == 0) & ((q == 0.0) | (q == 1.0)))     # corners are vertices
-        row, q = row[keep], q[keep]
-        sr = s[row]
-        w = np.empty((len(row), 3))
-        w[:, k], w[:, (k + 1) % 3], w[:, (k + 2) % 3] = (1 - sr) * (1 - q), (1 - sr) * q, sr
-        pts.append(w @ P[t])
-        tri.append(np.full(len(row), t, dtype=np.int64))
-        wts.append(w)
-    if not pts:
+    sel = np.nonzero(edge.max(axis=1) > max(spacing, min_edge))[0]
+    if not len(sel):
         return np.zeros((0, 3)), np.zeros(0, dtype=np.int64), np.zeros((0, 3))
-    return np.vstack(pts), np.concatenate(tri), np.vstack(wts)
+    # The lattices of all selected facets are built in one pass, ragged arrays
+    # indexed by facet, then row, then point. A facet has `rows` rows parallel
+    # to its long edge; row r holds `m[r] + 1` points.
+    k = longest[sel]
+    base = edge[sel, k]
+    rows = np.maximum(1, np.ceil(area2[sel] / base / spacing - 1e-9).astype(np.int64))
+    facet_of_row = np.repeat(np.arange(len(sel)), rows)
+    row_in_facet = np.arange(len(facet_of_row)) - np.repeat(np.cumsum(rows) - rows, rows)
+    s = row_in_facet / rows[facet_of_row]
+    m = np.maximum(1, np.ceil((1.0 - s) * base[facet_of_row] / spacing - 1e-9).astype(np.int64))
+    row_of_point = np.repeat(np.arange(len(m)), m + 1)
+    first = np.repeat(np.cumsum(m + 1) - (m + 1), m + 1)
+    q = (np.arange(len(row_of_point)) - first) / m[row_of_point]
+    keep = ~((row_in_facet[row_of_point] == 0) & ((q == 0.0) | (q == 1.0)))     # corners are vertices
+    row_of_point, q = row_of_point[keep], q[keep]
+    sr = s[row_of_point]
+    facet = facet_of_row[row_of_point]
+    kp = k[facet]
+    at = np.arange(len(q))
+    w = np.zeros((len(q), 3))
+    w[at, kp], w[at, (kp + 1) % 3], w[at, (kp + 2) % 3] = (1 - sr) * (1 - q), (1 - sr) * q, sr
+    # One small matrix product per facet, not one over everything: the sums
+    # then run in the same order as for a facet on its own.
+    pts = np.empty((len(q), 3))
+    ends = np.searchsorted(facet, np.arange(len(sel) + 1))
+    for i, t in enumerate(sel):
+        lo, hi = ends[i], ends[i + 1]
+        pts[lo:hi] = w[lo:hi] @ P[t]
+    return pts, sel[facet].astype(np.int64), w
 
 
 def sample_points(verts, faces, region, vids, tolerance=None):

@@ -62,11 +62,51 @@ def loop_winding_sign(loop: list[int], verts: np.ndarray, fit_obj) -> int:
 
 
 def _face_normal(v0, v1, v2):
-    n = np.cross(v1 - v0, v2 - v0)
-    norm = np.linalg.norm(n)
+    # Scalar arithmetic, the same operations in the same order as `np.cross` and
+    # `np.linalg.norm` on three components, without their per-call overhead.
+    x0, y0, z0 = v0.tolist()
+    x1, y1, z1 = v1.tolist()
+    x2, y2, z2 = v2.tolist()
+    ux, uy, uz = x1 - x0, y1 - y0, z1 - z0
+    vx, vy, vz = x2 - x0, y2 - y0, z2 - z0
+    nx = uy * vz - uz * vy
+    ny = uz * vx - ux * vz
+    nz = ux * vy - uy * vx
+    norm = math.sqrt(nx * nx + ny * ny + nz * nz)
     if norm < 1e-14:
         return None
-    return n / norm
+    return np.array((nx / norm, ny / norm, nz / norm))
+
+
+def _face_normals_bulk(verts: np.ndarray, faces) -> tuple[np.ndarray, np.ndarray]:
+    """`_face_normal` for every triangle at once: `(normals, ok)`, `normals` an
+    (n, 3) array (rows of a face without a normal are meaningless) and `ok` a
+    bool array that is False where `_face_normal` returns None."""
+    tri = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    v0 = verts[tri[:, 0]]
+    n = np.cross(verts[tri[:, 1]] - v0, verts[tri[:, 2]] - v0)
+    norm = np.linalg.norm(n, axis=1)
+    ok = ~(norm < 1e-14)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return n / norm[:, None], ok
+
+
+def triangle_cross(verts, faces, region):
+    """Cross product (2 x area x unit normal) of each triangle of `region`, an
+    (n, 3) array."""
+    tri = np.array([faces[f] for f in region], dtype=np.int64).reshape(-1, 3)
+    return np.cross(verts[tri[:, 1]] - verts[tri[:, 0]], verts[tri[:, 2]] - verts[tri[:, 0]])
+
+
+def sum_rows(rows):
+    """Sum of the rows of an (n, 3) array, one after the other from zero: the
+    order of a loop that adds each to an accumulator."""
+    x = y = z = 0.0
+    for rx, ry, rz in rows.tolist():
+        x += rx
+        y += ry
+        z += rz
+    return np.array((x, y, z))
 
 
 def flip_degenerate_triangles(verts: np.ndarray,
@@ -86,8 +126,7 @@ def flip_degenerate_triangles(verts: np.ndarray,
 
     Returns `(faces, face_ids)`; the inputs are not changed and are returned
     as they are when there is nothing to flip."""
-    bad = [i for i, (a, b, c) in enumerate(faces)
-           if _face_normal(verts[a], verts[b], verts[c]) is None]
+    bad = np.flatnonzero(~_face_normals_bulk(verts, faces)[1]).tolist()
     if not bad:
         return faces, face_ids
     tris = [tuple(int(v) for v in f) for f in faces]
@@ -157,9 +196,8 @@ def segment(verts: np.ndarray, faces: Sequence[tuple[int, int, int]],
     manifold edges). Returns a list of patches, each a list of face indices.
     """
     n = len(faces)
-    normals = [None] * n
-    for i, (a, b, c) in enumerate(faces):
-        normals[i] = _face_normal(verts[a], verts[b], verts[c])
+    unit, ok = _face_normals_bulk(verts, faces)
+    normals = [unit[i] if ok[i] else None for i in range(n)]
 
     edge_faces: dict[tuple[int, int], list[int]] = {}
     for i, (a, b, c) in enumerate(faces):
@@ -564,12 +602,19 @@ class TorusFit:
 
 
 def _orthonormal_basis(axis_dir: np.ndarray):
-    axis_dir = axis_dir / np.linalg.norm(axis_dir)
-    ref = np.array([1.0, 0.0, 0.0]) if abs(axis_dir[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-    e1 = np.cross(axis_dir, ref)
-    e1 /= np.linalg.norm(e1)
-    e2 = np.cross(axis_dir, e1)
-    return e1, e2
+    # Scalar arithmetic in the order of the NumPy calls it replaces (cross
+    # product, norm, division); this runs for every boundary edge classified.
+    ax, ay, az = axis_dir.tolist()
+    norm = math.sqrt(ax * ax + ay * ay + az * az)
+    if norm == 0.0:
+        norm = np.float64(0.0)  # divide as NumPy does (nan/inf), not ZeroDivisionError
+    ax, ay, az = ax / norm, ay / norm, az / norm
+    rx, ry, rz = (1.0, 0.0, 0.0) if abs(ax) < 0.9 else (0.0, 1.0, 0.0)
+    ex, ey, ez = ay * rz - az * ry, az * rx - ax * rz, ax * ry - ay * rx
+    norm = math.sqrt(ex * ex + ey * ey + ez * ez)
+    ex, ey, ez = ex / norm, ey / norm, ez / norm
+    return (np.array((ex, ey, ez)),
+            np.array((ay * ez - az * ey, az * ex - ax * ez, ax * ey - ay * ex)))
 
 
 def plane_fit(pts: np.ndarray) -> PlaneFit:
@@ -1070,12 +1115,6 @@ def distance_to_surface(fit_obj, p: np.ndarray) -> float | None:
 # ---------------------------------------------------------------------------
 
 
-def _vec_len(v: np.ndarray) -> float:
-    """L2 norm of a 3-vector without `np.linalg.norm`'s per-call dispatch
-    overhead (`merge_collinear` calls this hundreds of thousands of times)."""
-    return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
-
-
 def merge_collinear(loop: list[int], verts: np.ndarray, tolerance: float,
                      angle_tol_deg: float = 3.0) -> list[int]:
     """Drop boundary vertices between two edges that are practically one
@@ -1086,12 +1125,16 @@ def merge_collinear(loop: list[int], verts: np.ndarray, tolerance: float,
 
     The angle test is primary and uses only the immediate neighbours: a fixed
     mm tolerance against an ever-longer merged chord stops merging early on a
-    long, slightly noisy edge and leaves a comb of short segments."""
+    long, slightly noisy edge and leaves a comb of short segments.
+
+    Plain float arithmetic on the unpacked coordinates: this runs for every
+    candidate triangle `merge_coplanar` adds past the boundary cap."""
     n = len(loop)
     if n <= 3:
         return loop
     keep = [True] * n
-    pts = verts[loop]
+    pts = verts[loop].tolist()
+    sqrt = math.sqrt
     cos_thresh = math.cos(math.radians(angle_tol_deg))
     # A pass removes at most every other surviving point of a straight run, so
     # collapsing n points takes ~log2(n) passes.
@@ -1110,16 +1153,16 @@ def merge_collinear(loop: list[int], verts: np.ndarray, tolerance: float,
             next_i = idxs[(k + 1) % m]
             if not keep[prev_i] or not keep[next_i]:
                 continue  # neighbour removed this pass: re-check next pass
-            a = pts[prev_i]
-            b = pts[i]
-            c = pts[next_i]
-            d1 = b - a
-            d2 = c - b
-            l1 = _vec_len(d1)
-            l2 = _vec_len(d2)
+            ax, ay, az = pts[prev_i]
+            bx, by, bz = pts[i]
+            cx, cy, cz = pts[next_i]
+            d1x, d1y, d1z = bx - ax, by - ay, bz - az
+            d2x, d2y, d2z = cx - bx, cy - by, cz - bz
+            l1 = sqrt(d1x * d1x + d1y * d1y + d1z * d1z)
+            l2 = sqrt(d2x * d2x + d2y * d2y + d2z * d2z)
             if l1 < 1e-12 or l2 < 1e-12:
                 continue
-            cosang = float(np.dot(d1, d2) / (l1 * l2))
+            cosang = (d1x * d2x + d1y * d2y + d1z * d2z) / (l1 * l2)
             cosang = max(-1.0, min(1.0, cosang))
             if cosang >= cos_thresh:
                 keep[i] = False
@@ -1127,15 +1170,15 @@ def merge_collinear(loop: list[int], verts: np.ndarray, tolerance: float,
                 continue
             # fallback distance check, for short/noisy segments where the
             # angle test alone can be unreliable
-            ac = c - a
-            length = _vec_len(ac)
+            acx, acy, acz = cx - ax, cy - ay, cz - az
+            length = sqrt(acx * acx + acy * acy + acz * acz)
             if length < 1e-12:
                 continue
-            t = float(np.dot(b - a, ac) / (length * length))
+            t = (d1x * acx + d1y * acy + d1z * acz) / (length * length)
             if t <= 0.0 or t >= 1.0:
                 continue  # b isn't between a and c -- a real corner
-            closest = a + t * ac
-            if _vec_len(b - closest) <= tolerance:
+            rx, ry, rz = bx - (ax + t * acx), by - (ay + t * acy), bz - (az + t * acz)
+            if sqrt(rx * rx + ry * ry + rz * rz) <= tolerance:
                 keep[i] = False
                 removed_any = True
         if not removed_any:

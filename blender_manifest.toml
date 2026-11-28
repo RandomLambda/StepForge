@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "step_forge"
-version = "3.9.8"
+version = "4.0.0"
 name = "StepForge"
 tagline = "Import & export STEP/STP, pure Python"
 maintainer = "Philip Gruenenfelder"
