@@ -10,6 +10,7 @@ and speed, this one to get curved surfaces back as curves.
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Sequence
 
@@ -18,15 +19,19 @@ import numpy as np
 from . import boundary as _boundary
 from . import fit as _fit
 from . import freeform as _freeform
+from . import regions as _regions
 from . import workers as _workers
 from .exporter import step_header, step_str
 from .geometry import _basis_funs, _find_span
 
 
 def _num(x: float) -> str:
+    # 15 significant digits: a float64 holds 15.9, so this drops only the
+    # last-bit dust of unit conversions (18.000000000000004 -> 18.)
+    x = float(f"{float(x):.15g}")
     if x == 0:
         return "0."
-    s = repr(float(x)).upper()
+    s = repr(x).upper()
     mant, _, exp = s.partition("E")
     if "." not in mant:
         mant += "."          # Part 21 reals need the point, "5.E-06" too
@@ -62,9 +67,22 @@ class _FaceBuilder:
         # How many boundary edges were written as a fitted curve instead of a
         # straight LINE (see `_try_curve_from_span`).
         self.bspline_curve_count = 0
+        # B-rep vertices moved onto the exact intersection of their faces, and
+        # the exact circle of an edge on an exact curved face, keyed by the
+        # sorted vertex pair (see `_exact_boundary`)
+        self.exact_pos: dict[int, np.ndarray] = {}
+        self.circle_hints: dict[tuple[int, int], _fit.EdgeSeg] = {}
+        self.hint_tol = 0.0     # how close a run must lie to its hint circle
+        # edges between two exact faces, whose raw mesh run lies on the
+        # true edge (see `_exact_curve`)
+        self.exact_edges: set[tuple[int, int]] = set()
+        # circle of a cylinder, cone or torus face through the ends of an
+        # edge on its rim (see `_rim_circles`)
+        self.rim_circles: dict[tuple[int, int], _fit.EdgeSeg] = {}
 
     def _pos(self, vidx: int) -> np.ndarray:
-        return self.verts[vidx]
+        p = self.exact_pos.get(vidx)
+        return self.verts[vidx] if p is None else p
 
     def vertex(self, vidx: int) -> int:
         cached = self._vertex_cache.get(vidx)
@@ -127,6 +145,8 @@ class _FaceBuilder:
         if raw_span is None or len(raw_span) < 4:
             return None
         pts = np.array([self._pos(v) for v in raw_span], dtype=float)
+        if _boundary.corners(pts, self.hint_tol):
+            return None
         fitted = _fit_interpolating_bspline(pts)
         if fitted is None:
             return None
@@ -192,6 +212,59 @@ class _FaceBuilder:
         return _fit.EdgeSeg(kind="circle", p0=a, p1=b, center=center, radius=r,
                             axis=axis, ref_dir=ref)
 
+    def _on_circle(self, seg, raw_span) -> bool:
+        """Whether a raw run of three or more mesh vertices lies on the circle
+        `seg` within `hint_tol`."""
+        if not raw_span or len(raw_span) < 3 or not self.hint_tol:
+            return False
+        d = np.array([self._pos(v) for v in raw_span], dtype=float) - seg.center
+        h = d @ seg.axis
+        radial = np.linalg.norm(d - h[:, None] * seg.axis[None, :], axis=1)
+        return float(np.max(np.hypot(radial - seg.radius, h))) <= self.hint_tol
+
+    def _rim_circle(self, key, a: int, b: int, raw_span, tolerance):
+        """The circle a curved face next to edge `key` has through its ends
+        (`rim_circles`; the exact one of `circle_hints` where there is one),
+        if the raw run behind the edge lies within `tolerance` of it."""
+        rim = self.circle_hints.get(key) or self.rim_circles.get(key)
+        if rim is None or not tolerance:
+            return None
+        return rim if self._span_off(a, b, rim, raw_span) <= tolerance else None
+
+    def _span_off(self, a: int, b: int, circ, raw_span) -> float:
+        """How far the inner points of the raw run behind edge a->b lie from
+        the circle `circ`, or from the straight line a-b when it is None."""
+        if not raw_span or len(raw_span) < 3:
+            return 0.0
+        pts = np.array([self._pos(v) for v in raw_span[1:-1]], dtype=float)
+        if circ is not None:
+            d = pts - circ.center
+            h = d @ circ.axis
+            radial = np.linalg.norm(d - h[:, None] * circ.axis[None, :], axis=1)
+            return float(np.max(np.hypot(radial - circ.radius, h)))
+        pa, pb = self._pos(a), self._pos(b)
+        ab = pb - pa
+        L2 = float(np.dot(ab, ab))
+        if L2 <= 0.0:
+            return float(np.max(np.linalg.norm(pts - pa, axis=1)))
+        t = np.clip((pts - pa) @ ab / L2, 0.0, 1.0)
+        return float(np.max(np.linalg.norm(pts - (pa + t[:, None] * ab), axis=1)))
+
+    def _exact_curve(self, a: int, b: int, raw_span, fit_obj, tolerance):
+        """`(curve id or None, same_sense)` for an edge between two exact
+        faces that no circle of theirs explains. Its raw mesh run lies on
+        the true edge, so the edge is written as what that run is within
+        `hint_tol`: straight (None, the caller writes the LINE), one circle,
+        or a curve through the run. Simplification within `tolerance` keeps
+        few vertices; a LINE or circle between them that `tolerance` alone
+        accepted cuts up to that much off both faces."""
+        if self._span_off(a, b, None, raw_span) <= self.hint_tol:
+            return None, True
+        circ = self._circle_from_span(raw_span, self.hint_tol)
+        if circ is not None:
+            return self._emit_circle(circ), self._arc_sense_from_span(circ, raw_span)
+        return self._try_curve_from_span(raw_span, fit_obj, tolerance), True
+
     def _arc_sense_from_span(self, seg, raw_span) -> bool | None:
         """Direction of a circular arc from the mesh vertices it was simplified
         from: True if going a -> b counter-clockwise (in the circle's own
@@ -236,15 +309,38 @@ class _FaceBuilder:
         va = self.vertex(a)
         vb = self.vertex(b)
         same_sense = True
+        # The arc as the exact curved face on either side defines it
+        # (`_exact_boundary`), in place of a circle the writing face would
+        # take from the mesh. A chord within `tolerance` of a small arc (a
+        # slot's half circle on a large part) bounds a half cylinder by its
+        # diameter, which a reader cannot tell from the other half. Without
+        # an exact circle, the rim circle of the curved face on either side
+        # (`_rim_circles`): which face writes the edge first must not decide
+        # whether it is an arc or a chord.
+        hint = self.circle_hints.get(key)
+        # Between two exact faces every curve is checked against the raw run
+        # (`_exact_curve`): a circle the curved face's rim suggests may be a
+        # different curve on it (a cylinder ending on a freeform corner).
+        exact = key in self.exact_edges and raw_span is not None and len(raw_span) >= 3
+        curve = None
         if seg is not None and seg.kind == "circle" and seg.radius > 1e-9:
-            curve = self._emit_circle(seg)
-            same_sense = self._arc_sense_from_span(seg, raw_span)
-            if same_sense is None:
-                same_sense = self._circle_same_sense(seg, a, b, winding_sign)
+            if hint is not None:
+                if float(np.dot(seg.axis, hint.axis)) < 0:
+                    winding_sign = -winding_sign
+                seg = hint
+            if not exact or self._span_off(a, b, seg, raw_span) <= self.hint_tol:
+                curve = self._emit_circle(seg)
+                same_sense = self._arc_sense_from_span(seg, raw_span)
+                if same_sense is None:
+                    same_sense = self._circle_same_sense(seg, a, b, winding_sign)
         else:
-            curve = None
             circ = self._circle_from_span(raw_span, tolerance)
-            if circ is not None:
+            if hint is not None and (circ is not None or self._on_circle(hint, raw_span)):
+                circ = hint
+            if circ is None:
+                circ = self._rim_circle(key, a, b, raw_span, tolerance)
+            if circ is not None and (not exact or
+                                     self._span_off(a, b, circ, raw_span) <= self.hint_tol):
                 # The face writing this edge first may not know it is an arc
                 # (a plane classifies every edge as a line), yet the mesh
                 # between the two simplified ends is round, as the neighbouring
@@ -252,13 +348,16 @@ class _FaceBuilder:
                 # to its sagitta out of both faces.
                 curve = self._emit_circle(circ)
                 same_sense = self._arc_sense_from_span(circ, raw_span)
-            else:
+            elif not exact:
                 wants_curve = (seg is not None and seg.kind == "chord") or (
                     fit_obj is not None and getattr(fit_obj, "kind", None) == "bspline")
                 if wants_curve:
                     curve = self._try_curve_from_span(raw_span, fit_obj, tolerance)
-            if curve is None:
-                curve = self._emit_line(a, b)
+        if curve is None and exact:
+            curve, same_sense = self._exact_curve(a, b, raw_span, fit_obj, tolerance)
+        if curve is None:
+            curve = self._emit_line(a, b)
+            same_sense = True
         flag = ".T." if same_sense else ".F."
         edge_id = self.w.add(f"EDGE_CURVE('',#{va},#{vb},#{curve},{flag})")
         self._edge_cache[key] = (a, b, edge_id)
@@ -444,6 +543,17 @@ def _make_surface(w: _Writer, fit_obj, scale: float) -> int:
         mult_v = ",".join(str(m) for m in vm)
         knot_u = ",".join(_num(k) for k in uk)
         knot_v = ",".join(_num(k) for k in vk)
+        weights = getattr(fit_obj, "weights", None)
+        if weights is not None:
+            # An imported rational surface (a bend or fillet a CAD system
+            # wrote as NURBS) goes back as the same complex entity.
+            wrows = ",".join("(" + ",".join(_num(x) for x in row) + ")" for row in weights)
+            return w.add(
+                f"(BOUNDED_SURFACE()B_SPLINE_SURFACE({fit_obj.deg_u},{fit_obj.deg_v},"
+                f"{grid},.UNSPECIFIED.,.F.,.F.,.F.)"
+                f"B_SPLINE_SURFACE_WITH_KNOTS(({mult_u}),({mult_v}),({knot_u}),({knot_v}),"
+                f".UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()"
+                f"RATIONAL_B_SPLINE_SURFACE(({wrows}))REPRESENTATION_ITEM('')SURFACE())")
         # Non-rational, non-periodic, not self-intersecting: every optional
         # NURBS feature is declared off rather than left for a reader to infer.
         return w.add(
@@ -529,6 +639,9 @@ def _loop_is_full_circle(loop, segs, verts, fit_obj):
     return True
 
 
+SEAM_ALIGNED_RAD = 1e-3     # two rim vertices this close in angle make a generator
+
+
 def _make_seamed_loop(fb: _FaceBuilder, verts: np.ndarray, fitted,
                       ring0, ring1, tolerance: float,
                       winding_signs: tuple[int, int] = (1, -1)):
@@ -560,7 +673,8 @@ def _make_seamed_loop(fb: _FaceBuilder, verts: np.ndarray, fitted,
     a LINE inside its angle tolerance (exact for a cylinder or cone), or for a
     torus a meridian CIRCLE with a small chord error bounded by how finely the
     ring was tessellated. D is chosen as the angularly closest vertex to
-    minimise that gap.
+    minimise that gap, and A moves along ring0 where another vertex of it has
+    a closer partner.
 
     Returns `(loop, None, per_edge_winding)` (segs `None`, so `_make_loop`
     classifies every edge, ring and connector alike), or `None` if the two
@@ -575,14 +689,28 @@ def _make_seamed_loop(fb: _FaceBuilder, verts: np.ndarray, fitted,
         d = fb._pos(vidx) - axis_pt
         return math.atan2(float(np.dot(d, e2)), float(np.dot(d, e1)))
 
+    angles1 = [_angle_of(v) for v in loop1]
+
+    def _partner(vidx):
+        """`(angle apart, position in loop1)` of the ring1 vertex nearest to
+        `vidx` around the axis."""
+        theta = _angle_of(vidx)
+        return min((abs(math.atan2(math.sin(u - theta), math.cos(u - theta))), k)
+                   for k, u in enumerate(angles1))
+
+    # The seam starts at ring0's first vertex if that faces a vertex of ring1.
+    # On a staggered tessellation only some do, and a connector across the
+    # offset is no generator: it leaves the surface and misleads a reader about
+    # which part the face covers. Then take the best aligned pair.
+    start, best = 0, _partner(loop0[0])
+    if best[0] > SEAM_ALIGNED_RAD:
+        for i in range(1, len(loop0)):
+            other = _partner(loop0[i])
+            if other[0] < best[0] - SEAM_ALIGNED_RAD:
+                start, best = i, other
+    loop0 = list(loop0[start:]) + list(loop0[:start])
     a_cut = loop0[0]
-    theta_a = _angle_of(a_cut)
-    best_k, best_dtheta = 0, None
-    for k, v in enumerate(loop1):
-        dtheta = abs(math.atan2(math.sin(_angle_of(v) - theta_a),
-                                math.cos(_angle_of(v) - theta_a)))
-        if best_dtheta is None or dtheta < best_dtheta:
-            best_dtheta, best_k = dtheta, k
+    best_k = best[1]
     d_cut = loop1[best_k]
     loop1_reordered = loop1[best_k:] + loop1[:best_k]
 
@@ -659,12 +787,14 @@ class BrepStats:
         self.patches_merged = 0
 
 
-def _accept_patch(verts, faces, patch_face_idx, fit_obj, tolerance, angle_tol_deg=3.0):
+def _accept_patch(verts, faces, patch_face_idx, fit_obj, tolerance, angle_tol_deg=3.0,
+                  simplify_tol=None):
     """Re-check every boundary edge's chord-approximation error against
     `tolerance`; reject the whole patch (the caller falls back to per-triangle
     planar faces) if any edge deviates too much, if the boundary is not a
     clean, simply connected silhouette, or if the combined boundary (outer
     ring and holes) exceeds `_fit.MAX_BOUNDARY_PTS` (see `merge_coplanar`).
+    The loops are simplified with `simplify_tol` (default `tolerance`).
 
     Returns `(simplified, winding_signs)` on acceptance, `None` on rejection.
     `winding_signs` has one `fit.loop_winding_sign(...)` per loop (only
@@ -684,7 +814,8 @@ def _accept_patch(verts, faces, patch_face_idx, fit_obj, tolerance, angle_tol_de
     # plane fit, full-circle collapse) before counting against MAX_BOUNDARY_PTS:
     # the raw per-vertex count overstates a patch's complexity and would reject
     # large flat faces for being finely tessellated.
-    simplified = [_fit.simplify_loop(loop, verts, fit_obj, tolerance, angle_tol_deg)
+    stol = tolerance if simplify_tol is None else simplify_tol
+    simplified = [_fit.simplify_loop(loop, verts, fit_obj, stol, angle_tol_deg)
                   for loop in loops]
     if sum(len(nl) for nl, _ in simplified) > _fit.MAX_BOUNDARY_PTS:
         return None  # too complex for the reader's triangulator
@@ -770,11 +901,14 @@ def _refit_same_kind(verts, faces, face_idx, seed_fit):
     return None
 
 
-def _merge_adjacent_patches(verts, faces, entries, tolerance, angle_tol_deg=3.0):
+def _merge_adjacent_patches(verts, faces, entries, tolerance, angle_tol_deg=3.0,
+                            tight=None, fit_tol=None):
     """Merge two adjacent, already fitted PRIMITIVE patches into one larger
     face when they plausibly belong to the same surface (`_fits_compatible`)
     and the combined, re-fitted patch still passes `_accept_patch` (boundary
     stays simple, within `MAX_BOUNDARY_PTS`, every edge within `tolerance`).
+    "Same surface" and the vertices' distance from the merged one are judged
+    within `fit_tol` (default `tolerance`).
     Repeats until nothing changes, so a run of 3+ over-segmented patches
     collapses in one call.
 
@@ -783,6 +917,8 @@ def _merge_adjacent_patches(verts, faces, entries, tolerance, angle_tol_deg=3.0)
     take part; freeform and flat patches have their own merge passes
     (`freeform.fit_freeform_regions`, `fit.merge_coplanar`). Mutates and
     returns `entries`."""
+    if fit_tol is None:
+        fit_tol = tolerance
     changed = True
     while changed:
         changed = False
@@ -810,19 +946,23 @@ def _merge_adjacent_patches(verts, faces, entries, tolerance, angle_tol_deg=3.0)
 
         for i, j in sorted(pairs):
             f1, f2 = entries[i]["fit"], entries[j]["fit"]
-            if not _fits_compatible(f1, f2, tolerance, angle_tol_deg):
+            if not _fits_compatible(f1, f2, fit_tol, angle_tol_deg):
                 continue
             combined = sorted(set(entries[i]["group"]) | set(entries[j]["group"]))
             refit = _refit_same_kind(verts, faces, combined, f1)
-            if refit is None or refit.max_err > tolerance:
+            if refit is None or refit.max_err > fit_tol:
                 continue
             accepted = _accept_patch(verts, faces, combined, refit, tolerance, angle_tol_deg)
             if accepted is not None:
+                refit, accepted = _try_polish(verts, faces, combined, refit, accepted,
+                                              tolerance, angle_tol_deg, tight)
                 simplified, winding_signs = accepted
             else:
                 check_loops, check_ok = _fit.boundary_loops(faces, combined)
                 if not (check_ok and len(check_loops) == 0):
                     continue  # not usable merged either way -- leave both as they were
+                refit, _ = _try_polish(verts, faces, combined, refit, None,
+                                       tolerance, angle_tol_deg, tight)
                 simplified, winding_signs = [], []
             entries[i] = {"kind": "primitive", "fit": refit, "group": combined,
                           "simplified": simplified, "winding": winding_signs}
@@ -853,15 +993,65 @@ class _SourceBSpline:
         self.ctrl = np.asarray(rec["ctrl"], dtype=float) * scale
         self.knots_u = np.asarray(rec["knots_u"], dtype=float)
         self.knots_v = np.asarray(rec["knots_v"], dtype=float)
+        w = rec.get("weights")
+        self.weights = None if w is None else np.asarray(w, dtype=float)
+        if self.weights is not None and self.weights.shape != self.ctrl.shape[:2]:
+            raise ValueError("weights do not match the control grid")
         self._surf = None
+        span = np.ptp(self.ctrl.reshape(-1, 3), axis=0)
+        self._retry = 1e-6 * max(float(np.linalg.norm(span)), 1e-9)
 
-    def distance(self, p):
+    def _surface(self):
         from .geometry import BSplineSurface
         if self._surf is None:
             self._surf = BSplineSurface(self.deg_u, self.deg_v, self.ctrl,
-                                        self.knots_u, self.knots_v)
-        u, v = self._surf.invert(p)
-        return float(np.linalg.norm(self._surf.eval(u, v) - p))
+                                        self.knots_u, self.knots_v, self.weights)
+        return self._surf
+
+    def distance(self, p, limit=None):
+        """Distance from `p` to the surface. With `limit`, a point already
+        within it is not searched further and a search stops once it gets
+        within it: the value is then an upper bound that is `<= limit`
+        exactly when the true distance is (all a caller comparing it with
+        `limit` needs)."""
+        s = self._surface()
+        u, v = s.invert(p)
+        d = float(np.linalg.norm(s.eval(u, v) - p))
+        if d > self._retry and (limit is None or d > limit):
+            # Newton can end in the clamp at the end of a surface; the point
+            # may still be on it
+            u, v = s.nearest(p, stop=self._retry if limit is None else limit)
+            d = min(d, float(np.linalg.norm(s.eval(u, v) - p)))
+        return d
+
+    def sense(self, pts, normals):
+        """+1 if the surface normal (Su x Sv) points the way `normals` do at
+        the surface points nearest `pts` (weighted by their length), else -1."""
+        s = self._surface()
+        du = (s.umax - s.umin) * 1e-5
+        dv = (s.vmax - s.vmin) * 1e-5
+        vote = 0.0
+        for p, n in zip(pts, normals):
+            u, v = s.invert(p)
+            u0, u1 = max(u - du, s.umin), min(u + du, s.umax)
+            v0, v1 = max(v - dv, s.vmin), min(v + dv, s.vmax)
+            nn = np.cross(s.eval(u1, v) - s.eval(u0, v), s.eval(u, v1) - s.eval(u, v0))
+            ln = float(np.linalg.norm(nn))
+            if ln > 1e-18:
+                vote += float(nn @ n) / ln
+        return 1.0 if vote >= 0.0 else -1.0
+
+
+def _bspline_source_sense(fit_obj, verts, faces, group, max_samples=60) -> bool:
+    """`ADVANCED_FACE.same_sense` for an imported B-spline surface: True when
+    its normal points the way the group's triangles face."""
+    group = list(group)
+    if len(group) > max_samples:
+        step = len(group) / max_samples
+        group = [group[int(k * step)] for k in range(max_samples)]
+    tri = verts[np.array([faces[t] for t in group], dtype=np.int64)]
+    area_n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    return fit_obj.sense(tri.mean(axis=1), area_n) > 0.0
 
 
 def source_fit(rec: dict, scale: float):
@@ -892,14 +1082,14 @@ def source_fit(rec: dict, scale: float):
     return None
 
 
-def _source_distance(fit_obj, p):
+def _source_distance(fit_obj, p, limit=None):
     k = fit_obj.kind
     if k == "plane":
         return abs(float(np.dot(p - fit_obj.origin, fit_obj.normal)))
     if k == "sphere":
         return abs(float(np.linalg.norm(p - fit_obj.center)) - fit_obj.radius)
     if k == "bspline":
-        return fit_obj.distance(p)
+        return fit_obj.distance(p, limit)
     d = _fit.distance_to_surface(fit_obj, p)
     return float("inf") if d is None else d
 
@@ -929,11 +1119,11 @@ def _still_on_source(verts, faces, group, fit_obj, tolerance, max_checks=400):
     if len(interior) > max_checks and fit_obj.kind == "bspline":
         step = len(interior) / max_checks
         interior = [interior[int(k * step)] for k in range(max_checks)]
-    if any(_source_distance(fit_obj, verts[i]) > tolerance for i in interior):
+    if any(_source_distance(fit_obj, verts[i], tolerance) > tolerance for i in interior):
         return False
     for loop in loops:
         n = len(loop)
-        on = [_source_distance(fit_obj, verts[i]) <= tolerance for i in loop]
+        on = [_source_distance(fit_obj, verts[i], tolerance) <= tolerance for i in loop]
         if all(on):
             continue
         if not any(on):
@@ -1011,22 +1201,123 @@ def _face_sense(fit_obj, verts, faces, group) -> bool:
 MIN_ITEMS_FOR_POOL = 24
 
 
-def _fit_one_patch(verts, faces, patch, tolerance, line_angle_tol_deg):
+def _patch_points(verts, faces, group):
+    return verts[sorted({i for t in group for i in faces[t]})]
+
+
+def _try_polish(verts, faces, group, fit_obj, accepted, tolerance, angle_tol_deg, tight):
+    """`(fit, accepted)`: `fit_obj` refined and its round values snapped
+    (`regions.polish`) when that passes `_accept_patch` as well, else as
+    given. `accepted` is `fit_obj`'s own acceptance, None for a closed
+    surface (no boundary to check). Whether a patch is taken at all is
+    decided on the fit as fitted: polishing never lets one in."""
+    if tight is None:
+        return fit_obj, accepted
+    polished = _regions.polish(fit_obj, _patch_points(verts, faces, group), tight,
+                               limit=tolerance)
+    if accepted is None:
+        return polished, None
+    again = _accept_patch(verts, faces, group, polished, tolerance, angle_tol_deg)
+    return (polished, again) if again is not None else (fit_obj, accepted)
+
+
+def _fit_one_patch(verts, faces, patch, tolerance, line_angle_tol_deg, tight=None):
     """Fit + accept one smooth patch. Returns `(kind, fitted, simplified,
     winding_signs)`; kind is "fitted", "closed" (a surface without boundary,
-    e.g. a whole sphere) or "leftover" (no usable fit)."""
+    e.g. a whole sphere) or "leftover" (no usable fit). With `tight` the fit
+    is refined and its round values snapped (`regions.polish`)."""
     fitted = _fit.fit_patch(verts, faces, patch, tolerance)
-    if fitted is None:
+    if fitted is not None and fitted.kind == "cone":
+        # The plain cone fit takes its axis from the facet normals and is off
+        # by their unevenness; a tilted axis turns the rim circles into chords.
+        ref = _regions.refine_cone(_patch_points(verts, faces, patch), fitted,
+                                   pointed=True)
+        if ref is not None and ref.max_err < fitted.max_err:
+            fitted = ref
+    if fitted is None or not _regions.facets_agree(fitted, verts, faces, patch):
         return "leftover", None, None, None
     accepted = _accept_patch(verts, faces, patch, fitted, tolerance,
                              line_angle_tol_deg)
     if accepted is None:
         loops, ok = _fit.boundary_loops(faces, patch)
         if ok and len(loops) == 0:
+            fitted, _ = _try_polish(verts, faces, patch, fitted, None, tolerance,
+                                    line_angle_tol_deg, tight)
             return "closed", fitted, [], []
         return "leftover", None, None, None
+    fitted, accepted = _try_polish(verts, faces, patch, fitted, accepted, tolerance,
+                                   line_angle_tol_deg, tight)
     simplified, winding_signs = accepted
     return "fitted", fitted, simplified, winding_signs
+
+
+def _without(entries, leftover, taken):
+    """`entries` and `leftover` less what a curved face of another patch has
+    taken over (`regions.Stragglers`)."""
+    if not taken:
+        return entries, leftover
+    return ([e for e in entries if not taken.issuperset(e["group"])],
+            [t for t in leftover if t not in taken])
+
+
+def _split_leftover(verts, faces, patch, tolerance, tight, line_angle_tol_deg,
+                    stragglers=None):
+    """A smooth patch that fits no single primitive, taken apart into its
+    exact curved primitives and the planes between them (`regions.split_patch`).
+    Returns `(entries, leftover)`: the new primitive entries and the triangles
+    still without a face; `entries` is empty when the patch holds no exact
+    primitive, and the patch then goes on as before. A curved face may take
+    triangles of other patches (`stragglers`, a `regions.Stragglers`, which
+    records them)."""
+    curved, rest = _regions.split_patch(verts, faces, patch, tolerance, tight)
+    if not curved:
+        return [], list(patch)
+    entries, leftover = [], []
+    for fit_obj, group in curved:
+        fit_obj = _regions.polish(fit_obj, _patch_points(verts, faces, group), tight,
+                                  limit=tight)
+        extra = stragglers.of(fit_obj, group, tight) if stragglers else []
+        for tris in ([group + extra, group] if extra else [group]):
+            accepted = _accept_patch(verts, faces, tris, fit_obj, tolerance,
+                                     line_angle_tol_deg)
+            if accepted is None:
+                # Simplified at `tolerance`, a short stretch of the boundary
+                # (an arc end narrower than `tolerance`) loses its corner and
+                # leaves a diagonal chord across the surface. The group is
+                # exact, so its boundary points are exact too: simplify within
+                # `tight`.
+                accepted = _accept_patch(verts, faces, tris, fit_obj, tolerance,
+                                         line_angle_tol_deg, simplify_tol=tight)
+            if accepted is not None:
+                break
+        if accepted is None:
+            leftover.extend(group)
+            continue
+        if len(tris) > len(group):
+            stragglers.taken.update(extra)
+        simplified, winding_signs = accepted
+        entries.append({"kind": "primitive", "fit": fit_obj, "group": tris,
+                        "simplified": simplified, "winding": winding_signs})
+    for comp in rest:
+        pts = _patch_points(verts, faces, comp)
+        pf = _fit.plane_fit(pts) if len(pts) >= 3 else None
+        # Only an exact plane: a rest that bends or steps by less than
+        # `tolerance` is still several faces, and goes on to the freeform
+        # and flat fallbacks like any other leftover.
+        if pf is None or pf.max_err > tight:
+            leftover.extend(comp)
+            continue
+        pf = _regions.polish(pf, pts, tight, limit=tight)
+        accepted = _accept_patch(verts, faces, comp, pf, tolerance, line_angle_tol_deg)
+        if accepted is None:
+            leftover.extend(comp)
+            continue
+        simplified, winding_signs = accepted
+        entries.append({"kind": "primitive", "fit": pf, "group": comp,
+                        "simplified": simplified, "winding": winding_signs})
+    if not any(e["fit"].kind != "plane" for e in entries):
+        return [], list(patch)
+    return entries, leftover
 
 
 def _fit_one_group(verts, faces, group, tolerance, line_angle_tol_deg):
@@ -1075,10 +1366,11 @@ def _patch_job(state):
     data out."""
     verts, faces, patches = state["verts"], state["faces"], state["items"]
     tol, ang = state["tolerance"], state["line_angle_tol_deg"]
+    tight = state.get("tight")
 
     def run(pi):
         kind, fitted, simplified, winding = _fit_one_patch(
-            verts, faces, patches[pi], tol, ang)
+            verts, faces, patches[pi], tol, ang, tight)
         return kind, _pack(fitted), _pack_simplified(simplified), winding
     return run
 
@@ -1094,7 +1386,7 @@ def _group_job(state):
 
 
 def _fit_pooled(job, verts, faces, items, tolerance, line_angle_tol_deg,
-                max_workers, base, span, label):
+                max_workers, base, span, label, tight=None):
     """Generator: run `job` for every index of `items` on worker processes.
     Yields `(frac, msg)` (frac within [base, base + span]); returns the
     results in `items` order, or None if the workers failed (the caller then
@@ -1105,7 +1397,8 @@ def _fit_pooled(job, verts, faces, items, tolerance, line_angle_tol_deg,
              "faces": [tuple(int(i) for i in f) for f in faces],
              "items": [[int(i) for i in it] for it in items],
              "tolerance": float(tolerance),
-             "line_angle_tol_deg": float(line_angle_tol_deg)}
+             "line_angle_tol_deg": float(line_angle_tol_deg),
+             "tight": None if tight is None else float(tight)}
     results = [None] * total
     done = 0
     msg = f"Fitting {total} {label} on {n} core(s)..."
@@ -1141,8 +1434,9 @@ def _absorb_small_flat_faces(verts, faces, entries, tolerance):
     neighbours a boundary of a few tenths of a millimetre, and its outline,
     a few hundredths of a millimetre off a straight line, does not survive
     the reader. A face joins the neighbouring plane that shares the longest
-    edge with it and that all its vertices lie within half the tolerance of,
-    provided the joined outline is still a clean set of loops. Faces that
+    edge with it, that all its vertices lie within half the tolerance of and
+    that its triangles face (`regions.facets_agree`), provided the joined
+    outline is still a clean set of loops. Faces that
     keep their source surface never take part. Returns the remaining
     entries, in their order."""
     limit = SMALL_FACE_AREA * tolerance * tolerance
@@ -1181,6 +1475,8 @@ def _absorb_small_flat_faces(verts, faces, entries, tolerance):
             plane = entries[j]["fit"]
             if float(np.abs((pts - plane.origin) @ plane.normal).max()) > 0.5 * tolerance:
                 continue
+            if not _regions.facets_agree(plane, verts, faces, e["group"]):
+                continue    # a wall standing on the plane, not a sliver of it
             merged = list(entries[j]["group"]) + list(e["group"])
             loops, ok = _fit.boundary_loops(faces, merged)
             if not (ok and loops):
@@ -1191,6 +1487,407 @@ def _absorb_small_flat_faces(verts, faces, entries, tolerance):
             alive[i] = False
             break
     return [e for i, e in enumerate(entries) if alive[i]]
+
+
+def _align_seams(entries, prepared, verts):
+    """Give the two rims of a face that gets a seam (`_make_seamed_loop`) a
+    pair of vertices facing each other, so the seam is a generator. Where
+    simplification kept none, one rim edge is split at the raw mesh vertex that
+    faces a vertex of the other rim, in every face that has the edge."""
+    splits: dict[tuple[int, int], int] = {}
+    runs: dict[tuple[int, int], list[int]] = {}
+    for entry, (simplified, _, spans) in zip(entries, prepared):
+        fit_obj = entry["fit"]
+        if (not spans or fit_obj is None or len(simplified) != 2
+                or fit_obj.kind not in ("cylinder", "cone", "torus")
+                or not all(_loop_is_full_circle(loop, segs, verts, fit_obj)
+                           for loop, segs in simplified)):
+            continue
+        axis_pt, _, e1, e2 = _cyl_frame(fit_obj)
+
+        def angle(v, o=axis_pt, a=e1, b=e2):
+            d = verts[v] - o
+            return math.atan2(float(d @ b), float(d @ a))
+
+        def facing(v, w, angle=angle):
+            return abs(math.remainder(angle(v) - angle(w), _TWO_PI)) <= SEAM_ALIGNED_RAD
+
+        loop0, loop1 = simplified[0][0], simplified[1][0]
+        if any(facing(a, d) for a in loop0 for d in loop1):
+            continue
+        found = []
+        for ours, other in ((loop0, loop1), (loop1, loop0)):
+            for i, p in enumerate(other):
+                q = other[(i + 1) % len(other)]
+                for m in spans.get((p, q), ())[1:-1]:
+                    for a in ours:
+                        if facing(a, m):
+                            found.append((tuple(verts[a]), tuple(verts[m]), p, q, m))
+        if found:
+            *_, p, q, m = min(found)
+            key = (p, q) if p < q else (q, p)
+            splits[key] = m
+            runs[key] = spans[key]
+    if not splits:
+        return
+    for n, (simplified, winding, spans) in enumerate(prepared):
+        out = []
+        for loop, segs in simplified:
+            new_loop, new_segs = [], None if segs is None else []
+            for i, p in enumerate(loop):
+                q = loop[(i + 1) % len(loop)]
+                m = splits.get((p, q) if p < q else (q, p))
+                new_loop.append(p)
+                if segs is not None:
+                    new_segs.append(segs[i])
+                if m is None:
+                    continue
+                new_loop.append(m)
+                if segs is not None:
+                    new_segs[-1] = dataclasses.replace(segs[i], p1=verts[m])
+                    new_segs.append(dataclasses.replace(segs[i], p0=verts[m]))
+                if spans is None:       # a face the boundary graph left alone
+                    continue
+                run = runs[(p, q) if p < q else (q, p)]
+                if run[0] != p:
+                    run = run[::-1]
+                k = run.index(m)
+                for part in (run[:k + 1], run[k:]):
+                    spans[(part[0], part[-1])] = part
+                    spans[(part[-1], part[0])] = part[::-1]
+            out.append((new_loop, new_segs))
+        prepared[n] = (out, winding, spans)
+
+
+def _final_loops(entry, graph, faces, verts, stats):
+    """`(simplified, winding_signs, spans)` of one face as it is written: its
+    loops from the shared boundary graph when there is one (falling back to
+    the face's own simplified loops), each loop's winding, and the raw mesh
+    run behind every simplified edge."""
+    fitted = entry["fit"]
+    simplified = entry["simplified"]
+    winding_signs = entry["winding"]
+    entry_spans: dict[tuple[int, int], list[int]] | None = None
+    if graph is not None:
+        loops, ok = _fit.boundary_loops(faces, entry["group"])
+        if not (ok and loops):
+            stats.shared_loop_skipped_no_loops += 1
+        if ok and loops:
+            shared_pairs = [graph.simplify_loop(loop, with_spans=True) for loop in loops]
+            shared = [sl for sl, _ in shared_pairs]
+            entry_spans = {}
+            for _, sp in shared_pairs:
+                entry_spans.update(sp)
+            if not all(len(l) >= 3 for l in shared):
+                stats.shared_loop_skipped_short += 1
+            if all(len(l) >= 3 for l in shared):
+                stats.shared_loop_faces += 1
+                # No `try_collapse_circle_loop` here, deliberately: collapsing
+                # a round hole in a plane face to two arc edges is a per-FACE
+                # rewrite that the face on the other side of the ring does
+                # not do, so the two stop sharing edges and the shell opens.
+                # The ring's straight edges are shared instead of
+                # duplicated, at the same file size.
+                simplified = [(l, None) for l in shared]
+                if fitted is not None and fitted.kind in ("cylinder", "cone", "torus"):
+                    winding_signs = [
+                        _fit.loop_winding_sign(l, verts, fitted)
+                        for l, _ in simplified]
+                else:
+                    winding_signs = [1] * len(simplified)
+    if winding_signs is None:
+        winding_signs = [1] * len(simplified)
+    return simplified, winding_signs, entry_spans
+
+
+# Exact vertices and arcs where the faces are exact (see `_exact_boundary`).
+EXACT_BOUNDARY = True
+_ANALYTIC = ("plane", "cylinder", "cone", "sphere", "torus")
+
+
+# A solid with at least this share of its re-fitted triangles on surfaces that
+# hold their vertices within `tight` is a tessellated CAD model.
+CAD_SHARE = 0.5
+
+# What merges facets and straightens outlines on such a mesh works within this
+# fraction of the export tolerance instead of the whole of it, well inside the
+# sag of the mesh itself. A plane its vertices leave by more is not a face of the
+# model but several bent into one.
+CAD_FINE = 0.01
+
+# Freeform surfaces on such a mesh, as a fraction of the export tolerance: about
+# the sag of the mesh itself at the default settings of import and export.
+CAD_FREEFORM = 0.1
+
+
+def _is_cad_mesh(faces, entries, tight):
+    """Whether what the export has to fit from the mesh is a tessellated CAD
+    model (`CAD_SHARE`). Its vertices are the model's, so whatever no surface
+    explains on it (spline walls, corner blends) only moves away from the model
+    when it is merged or straightened within the whole export tolerance, which
+    suits a mesh that is approximate itself. Faces that keep their source
+    surface say nothing about the others: the flat facets of an earlier re-fit
+    carry theirs, too."""
+    kept = sum(len(e["group"]) for e in entries if e["kind"] == "source")
+    exact = sum(len(e["group"]) for e in entries
+                if e["kind"] != "source" and _exact_fit_of(e, tight) is not None)
+    return exact > 0 and exact >= CAD_SHARE * (len(faces) - kept)
+
+
+def _exact_fit_of(entry, tight):
+    """The entry's surface if its mesh lies on it within `tight` (an imported
+    source surface, or a fit `regions` made exact), else None."""
+    f = entry["fit"]
+    if entry["kind"] not in ("source", "primitive") or f is None:
+        return None
+    if getattr(f, "kind", None) not in _ANALYTIC:
+        return None
+    return f if float(getattr(f, "max_err", 0.0) or 0.0) <= tight else None
+
+
+# Every loop starts at its lowest vertex (see `_canonical_loops`).
+CANONICAL_LOOPS = True
+
+
+_TWO_PI = 2.0 * math.pi
+# Start candidates whose clearance from the holes differs by less than this
+# (radians) count as equally good; the lowest of them is taken.
+_CUT_TIE_RAD = 1e-6
+
+
+def _loop_angles(loop, fit_obj, fb, spans):
+    """Angles around the axis of a cylinder or cone fit along one loop, through
+    the raw mesh run behind each simplified edge where `spans` has it (a few
+    simplified vertices can be half a turn apart)."""
+    out = []
+    n = len(loop)
+    for i in range(n):
+        a, b = loop[i], loop[(i + 1) % n]
+        run = spans.get((a, b)) if spans else None
+        pts = [fb._pos(a)] if not run else [fb._pos(a)] + [fb.verts[v] for v in run[1:-1]]
+        out.extend(_fit._cyl_uv(fit_obj, p)[0] for p in pts)
+    return out
+
+
+def _covering_arc(angles):
+    """`(start, length)` of the shortest arc of directions holding `angles`."""
+    a = sorted(x % _TWO_PI for x in angles)
+    m = len(a)
+    if m < 2:
+        return (a[0] if a else 0.0), 0.0
+    gaps = [(a[(i + 1) % m] - a[i]) % _TWO_PI for i in range(m)]
+    i = max(range(m), key=lambda k: gaps[k])
+    return a[(i + 1) % m], _TWO_PI - gaps[i]
+
+
+def _arc_clearance(t, arc):
+    start, length = arc
+    d = (t - start) % _TWO_PI
+    return 0.0 if d <= length else min(d - length, _TWO_PI - d)
+
+
+def _band_cut_scores(simplified, fit_obj, fb, spans):
+    """Per loop of a cylinder or cone face: for a loop that winds once around
+    the axis, while the face also has holes, each vertex's clearance (angle
+    around the axis) from the nearest hole; else None.
+
+    A reader that unrolls such a face cuts it open along the axis at the
+    first point of the winding loop (StepForge's own importer does), and a
+    cut through a hole folds the unrolled face over itself. Starting the loop
+    as far from every hole as it can keeps the cut clear."""
+    winds, angles = [], []
+    for loop, _ in simplified:
+        us = _loop_angles(loop, fit_obj, fb, spans)
+        net = 0.0
+        for i in range(len(us)):
+            d = us[(i + 1) % len(us)] - us[i]
+            net += math.atan2(math.sin(d), math.cos(d))
+        winds.append(abs(net) > math.pi)
+        angles.append(us)
+    holes = [_covering_arc(us) for us, w in zip(angles, winds) if not w]
+    if not holes or not any(winds):
+        return [None] * len(simplified)
+    out = []
+    for (loop, _), w in zip(simplified, winds):
+        if not w:
+            out.append(None)
+            continue
+        ts = [_fit._cyl_uv(fit_obj, fb._pos(v))[0] for v in loop]
+        out.append([min(_arc_clearance(t, h) for h in holes) for t in ts])
+    return out
+
+
+def _canonical_loops(simplified, winding, fb, fit_obj=None, spans=None):
+    """`(simplified, winding)` with each `(loop, segs)` rotated to start at
+    its vertex with the smallest (x, y, z), rounded to a nanometre, and the
+    loops (with their winding signs) in the order of those start points.
+    Where a loop starts and which comes first is otherwise set by the order
+    of the imported mesh, so an unchanged part re-imported and exported again
+    would come back with the same faces in a different entity order; fixed,
+    the file text repeats. Same cycles, same directions.
+
+    A loop that winds around a cylinder or cone with holes in it starts, of
+    its vertices furthest from the holes, at the lowest (`_band_cut_scores`)."""
+    scores = [None] * len(simplified)
+    if fit_obj is not None and getattr(fit_obj, "kind", None) in ("cylinder", "cone"):
+        scores = _band_cut_scores(simplified, fit_obj, fb, spans)
+    rotated, starts = [], []
+    for (loop, segs), score in zip(simplified, scores):
+        n = len(loop)
+        if n < 2:
+            rotated.append((loop, segs))
+            starts.append(())
+            continue
+        keys = [tuple(round(float(c), 6) for c in fb._pos(v)) for v in loop]
+        cand = range(n)
+        if score is not None:
+            best = max(score)
+            cand = [i for i in range(n) if score[i] >= best - _CUT_TIE_RAD]
+        k = min(cand, key=lambda i: (keys[i], i))
+        starts.append(keys[k])
+        if k:
+            loop = list(loop[k:]) + list(loop[:k])
+            if segs is not None:
+                segs = list(segs[k:]) + list(segs[:k])
+        rotated.append((loop, segs))
+    order = sorted(range(len(rotated)), key=lambda i: (starts[i], i))
+    winding = list(winding) if winding is not None else None
+    return ([rotated[i] for i in order],
+            None if winding is None else [winding[i] for i in order])
+
+
+def _align_tangent_fillets(verts, faces, entries, tight):
+    """Move each exact fitted cylinder onto exact tangency with the exact
+    planes next to it (`regions.align_tangent`), so its rims meet them on
+    their contact lines and not 1e-8 mm beside them. Source surfaces are
+    exact already and stay as they are."""
+    owner = {t: i for i, e in enumerate(entries) for t in e["group"]}
+    nbrs: dict[int, set[int]] = {}
+    edge_tri: dict[tuple[int, int], int] = {}
+    for t, mine in owner.items():
+        a, b, c = faces[t]
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            other = edge_tri.get(key)
+            if other is None:
+                edge_tri[key] = t
+            elif owner[other] != mine:
+                i, j = owner[other], mine
+                nbrs.setdefault(i, set()).add(j)
+                nbrs.setdefault(j, set()).add(i)
+    for i, e in enumerate(entries):
+        f = _exact_fit_of(e, tight)
+        if e["kind"] != "primitive" or f is None or f.kind != "cylinder":
+            continue
+        planes = []
+        for j in sorted(nbrs.get(i, ())):
+            g = _exact_fit_of(entries[j], tight)
+            if g is not None and g.kind == "plane":
+                planes.append(g)
+        moved = _regions.align_tangent(f, planes, _patch_points(verts, faces, e["group"]),
+                                       tight)
+        if moved is not None:
+            e["fit"] = moved
+
+
+def _exact_boundary(fb, entries, prepared, tight):
+    """Fill `fb.exact_pos` and `fb.circle_hints` (see `_FaceBuilder`).
+
+    Every B-rep vertex whose faces include at least two exact surfaces is
+    moved onto their intersection (`regions.snap_point`, at most `tight`
+    away). Every edge between an exact cylinder, cone or torus and an exact
+    plane square to its axis, which is a circle of both, gets that circle,
+    centred where the axis meets the plane (any other plane cuts an ellipse,
+    which the mesh approximates better than any circle of the surface).
+    Every edge with exact faces on both sides (an imported source surface of
+    any kind, or an exact fit) goes into `fb.exact_edges`.
+    Nothing changes which vertices and edges exist: positions and curves
+    only."""
+    exact = [_exact_fit_of(e, tight) for e in entries]
+    exact_face = [f is not None or e["kind"] == "source" for f, e in zip(exact, entries)]
+    fb.hint_tol = tight
+    v_faces: dict[int, list[int]] = {}
+    e_faces: dict[tuple[int, int], list[int]] = {}
+    for ei, (simplified, _, _) in enumerate(prepared):
+        for loop, _ in simplified:
+            n = len(loop)
+            for i in range(n):
+                a, b = int(loop[i]), int(loop[(i + 1) % n])
+                lst = v_faces.setdefault(a, [])
+                if ei not in lst:
+                    lst.append(ei)
+                key = (a, b) if a < b else (b, a)
+                lst = e_faces.setdefault(key, [])
+                if ei not in lst:
+                    lst.append(ei)
+    for v, eis in v_faces.items():
+        fits = []
+        for ei in eis:
+            f = exact[ei]
+            if f is not None and all(f is not g for g in fits):
+                fits.append(f)
+        if len(fits) < 2:
+            continue
+        p = _regions.snap_point(fb.verts[v], fits, tight, tight)
+        if p is not None:
+            fb.exact_pos[v] = p
+    for key, eis in e_faces.items():
+        if len(eis) >= 2 and all(exact_face[ei] for ei in eis):
+            fb.exact_edges.add(key)
+        curved = [exact[ei] for ei in eis
+                  if exact[ei] is not None and exact[ei].kind in ("cylinder", "cone", "torus")]
+        if not curved:
+            continue
+        f = curved[0]
+        a, b = key
+        pa, pb = fb._pos(a), fb._pos(b)
+        seg = _fit.classify_edge(f, pa, pb)
+        if seg.kind != "circle" or seg.radius <= 1e-9:
+            continue
+        axis = f.axis_dir
+        if abs(float(np.dot(seg.axis, axis))) < 1.0 - 1e-12:
+            continue    # a torus meridian
+        origin = f.apex if f.kind == "cone" else f.axis_point
+        center = None
+        for ei in eis:
+            g = exact[ei]
+            if g is not None and g.kind == "plane" and \
+                    abs(float(np.dot(g.normal, axis))) > 1.0 - 1e-12:
+                t = float(np.dot(g.origin - origin, g.normal)) / float(np.dot(axis, g.normal))
+                center = origin + t * axis
+                break
+        if center is None:
+            continue
+        if f.kind in ("cylinder", "cone"):
+            if f.kind == "cylinder":
+                radius = float(f.radius)
+            else:
+                radius = abs(math.tan(f.semi_angle) * float(np.dot(center - f.apex, axis)))
+            seg = _fit.EdgeSeg(kind="circle", p0=pa, p1=pb, center=center, radius=radius,
+                               axis=axis, ref_dir=seg.ref_dir)
+        fb.circle_hints[key] = seg
+
+
+def _rim_circles(fb, entries, prepared):
+    """Fill `fb.rim_circles`: for every edge of a cylinder, cone or torus
+    face that the face classifies as one of its circles, that circle. A
+    plane face that writes such an edge first sees a line where the face on
+    the other side has an arc."""
+    for entry, (simplified, _, _) in zip(entries, prepared):
+        f = entry["fit"]
+        if getattr(f, "kind", None) not in ("cylinder", "cone", "torus"):
+            continue
+        for loop, segs in simplified:
+            n = len(loop)
+            for i in range(n):
+                a, b = int(loop[i]), int(loop[(i + 1) % n])
+                key = (a, b) if a < b else (b, a)
+                if key in fb.rim_circles:
+                    continue
+                seg = segs[i] if segs is not None else _fit.classify_edge(
+                    f, fb._pos(a), fb._pos(b))
+                if seg.kind == "circle" and seg.radius > 1e-9:
+                    fb.rim_circles[key] = seg
 
 
 def iter_build_brep_faces(w: _Writer, fb: _FaceBuilder, verts: np.ndarray,
@@ -1277,7 +1974,12 @@ def iter_build_brep_faces(w: _Writer, fb: _FaceBuilder, verts: np.ndarray,
             # The surface is exact, so unlike a fitted patch there is no
             # chord-vs-tolerance test on the boundary: its edges are the
             # mesh's own, sampled at the import's (possibly coarser) chord
-            # tolerance. Only a usable, not over-complex boundary is needed.
+            # tolerance. Only a usable boundary is needed. No cap on its
+            # size (`MAX_BOUNDARY_PTS`, for faces this export grows): the
+            # source face had that boundary, and `simplify_loop` keeps
+            # every raw point of a slot narrower than `tolerance`, so a cap
+            # would turn a slotted cylinder into the plane a re-fit within
+            # `tolerance` finds.
             loops, ok = _fit.boundary_loops(faces, group)
             if not ok:
                 continue
@@ -1286,8 +1988,6 @@ def iter_build_brep_faces(w: _Writer, fb: _FaceBuilder, verts: np.ndarray,
             else:
                 simplified = [_fit.simplify_loop(l, verts, fit_obj, tolerance,
                                                  line_angle_tol_deg) for l in loops]
-                if sum(len(nl) for nl, _ in simplified) > _fit.MAX_BOUNDARY_PTS:
-                    continue
                 winding_signs = ([_fit.loop_winding_sign(l, verts, fit_obj) for l in loops]
                                  if fit_obj.kind in ("cylinder", "cone", "torus")
                                  else [1] * len(loops))
@@ -1306,26 +2006,60 @@ def iter_build_brep_faces(w: _Writer, fb: _FaceBuilder, verts: np.ndarray,
         patches = _fit.segment(verts, faces, smooth_angle_deg)
 
     n_patches = max(len(patches), 1)
+    # vertex tolerance of the exact fits (`regions`): a CAD mesh's vertices
+    # lie on its surfaces up to float rounding
+    tight = _regions.tight_tolerance(verts, tolerance)
 
     patch_results = None
     if parallel and len(patches) >= MIN_ITEMS_FOR_POOL:
         patch_results = yield from _fit_pooled(
             "brep_export:_patch_job", verts, faces, patches, tolerance,
-            line_angle_tol_deg, max_workers, 0.0, 0.5, "patches")
+            line_angle_tol_deg, max_workers, 0.0, 0.5, "patches", tight=tight)
 
+    stragglers = _regions.Stragglers(verts, faces, patches)
     for pi, patch in enumerate(patches):
         if patch_results is None:
             yield 0.5 * (pi / n_patches), f"Fitting patch {pi + 1}/{n_patches}..."
-            res = _fit_one_patch(verts, faces, patch, tolerance, line_angle_tol_deg)
+            res = _fit_one_patch(verts, faces, patch, tolerance, line_angle_tol_deg,
+                                 tight)
         else:
             res = patch_results[pi]
         kind, fitted, simplified, winding_signs = res
         if kind == "leftover":
+            # Fillets are tangent to the faces they join, so one smooth patch
+            # can hold planes and cylinders at once: take it apart.
+            parts, rest = _split_leftover(verts, faces, patch, tolerance, tight,
+                                          line_angle_tol_deg, stragglers)
+            if parts:
+                entries.extend(parts)
+                leftover.extend(rest)
+                continue
             leftover.extend(patch)
             stats.rejected_patches += 1
             continue
         entries.append({"kind": "primitive", "fit": fitted, "group": patch,
                         "simplified": simplified, "winding": winding_signs})
+
+    entries, leftover = _without(entries, leftover, stragglers.taken)
+
+    # What everything that merges facets or straightens their outlines works
+    # within (see `CAD_FINE`). A patch taken as one plane within `tolerance`
+    # that leaves it by more than that is taken apart as well.
+    cad = _is_cad_mesh(faces, entries, tight)
+    fine = max(tight, CAD_FINE * tolerance) if cad else tolerance
+    if cad:
+        keep, bent = [], []
+        for e in entries:
+            is_bent = (e["kind"] == "primitive" and e["fit"].kind == "plane"
+                       and e["fit"].max_err > fine)
+            (bent if is_bent else keep).append(e)
+        entries = keep
+        for e in bent:
+            parts, rest = _split_leftover(verts, faces, e["group"], tolerance, tight,
+                                          line_angle_tol_deg, stragglers)
+            entries.extend(parts)
+            leftover.extend(rest)
+        entries, leftover = _without(entries, leftover, stragglers.taken)
 
     # Second tier: whatever no rigid primitive could hold gets one more chance
     # as a freeform surface before the flat fallback; without it an organic
@@ -1335,6 +2069,8 @@ def iter_build_brep_faces(w: _Writer, fb: _FaceBuilder, verts: np.ndarray,
                     f"leftover triangle(s)...")
         ff_stats: dict[str, object] = {}
         ff_tol = tolerance if not freeform_tolerance else freeform_tolerance
+        if cad:
+            ff_tol = min(ff_tol, CAD_FREEFORM * tolerance)
         accepted_ff, leftover = _freeform.fit_freeform_regions(
             verts, faces, leftover, ff_tol, stats=ff_stats)
         achievable = ff_stats.get("achievable_mm")
@@ -1350,24 +2086,24 @@ def iter_build_brep_faces(w: _Writer, fb: _FaceBuilder, verts: np.ndarray,
     # panel with a few mm of bow, say): one ADVANCED_FACE per triangle would
     # bloat the file and make a re-import tessellate every tiny face on its
     # own. Greedily re-flatten them into the largest local patches that stay
-    # within tolerance.
+    # within `fine`.
     if leftover:
         yield 0.65, f"Re-flattening {len(leftover)} leftover triangle(s)..."
-        groups = _fit.merge_coplanar(verts, faces, leftover, tolerance,
+        groups = _fit.merge_coplanar(verts, faces, leftover, fine,
                                       line_angle_tol_deg)
         n_groups = max(len(groups), 1)
 
         group_results = None
         if parallel and len(groups) >= MIN_ITEMS_FOR_POOL:
             group_results = yield from _fit_pooled(
-                "brep_export:_group_job", verts, faces, groups, tolerance,
+                "brep_export:_group_job", verts, faces, groups, fine,
                 line_angle_tol_deg, max_workers, 0.75, 0.15, "fallback faces")
 
         for gi, group in enumerate(groups):
             if group_results is None:
                 yield (0.75 + 0.15 * (gi / n_groups),
                        f"Preparing fallback face {gi + 1}/{n_groups}...")
-                res = _fit_one_group(verts, faces, group, tolerance,
+                res = _fit_one_group(verts, faces, group, fine,
                                      line_angle_tol_deg)
             else:
                 res = group_results[gi]
@@ -1395,12 +2131,15 @@ def iter_build_brep_faces(w: _Writer, fb: _FaceBuilder, verts: np.ndarray,
         yield 0.87, "Merging adjacent same-surface patches..."
         n_before = sum(1 for e in entries if e["kind"] == "primitive")
         entries = _merge_adjacent_patches(verts, faces, entries, tolerance,
-                                           line_angle_tol_deg)
+                                           line_angle_tol_deg, tight=tight,
+                                           fit_tol=fine)
         n_after = sum(1 for e in entries if e["kind"] == "primitive")
         stats.patches_merged = n_before - n_after
 
     if entries:
-        entries = _absorb_small_flat_faces(verts, faces, entries, tolerance)
+        entries = _absorb_small_flat_faces(verts, faces, entries, fine)
+        if EXACT_BOUNDARY:
+            _align_tangent_fillets(verts, faces, entries, tight)
 
     # ---- phase 2: one shared, simplified boundary per neighbour pair -----
     graph = None
@@ -1412,15 +2151,39 @@ def iter_build_brep_faces(w: _Writer, fb: _FaceBuilder, verts: np.ndarray,
         curved_gids = {gid for gid, e in enumerate(entries)
                        if e["fit"] is not None
                        and getattr(e["fit"], "kind", None) != "plane"}
+        # Between two exact faces the surfaces fix the outline, so those chains
+        # are straightened within `tolerance`; at `fine` they would be left as
+        # single mesh edges, written as chords.
+        exact_gids = {gid for gid, e in enumerate(entries)
+                      if e["kind"] == "source" or _exact_fit_of(e, tight) is not None}
         graph = _boundary.BoundaryGraph(
-            verts, faces, [e["group"] for e in entries], tolerance,
-            arc_fits=arc_fits, curved_gids=curved_gids)
+            verts, faces, [e["group"] for e in entries], fine,
+            arc_fits=arc_fits, curved_gids=curved_gids,
+            exact_gids=exact_gids, exact_tolerance=tolerance,
+            corner_tolerance=tight if EXACT_BOUNDARY else None)
         st = graph.stats()
         stats.boundary_chains = st["chains"]
         stats.boundary_points_raw = st["raw_edges"]
         stats.boundary_points_shared = st["simplified_edges"]
 
-    # ---- phase 3: write --------------------------------------------------
+    # ---- phase 3: every face's final loops ---------------------------------
+    prepared = []
+    for entry in entries:
+        prepared.append(_final_loops(entry, graph, faces, verts, stats))
+    if SEAMED_LOOPS:
+        _align_seams(entries, prepared, verts)
+
+    # Where the faces around a vertex or along an arc are exact surfaces, the
+    # vertex goes onto their intersection and the arc takes its circle from
+    # the curved face, so neither carries the mesh's float rounding.
+    if EXACT_BOUNDARY and entries:
+        _exact_boundary(fb, entries, prepared, tight)
+    _rim_circles(fb, entries, prepared)
+    if CANONICAL_LOOPS:
+        prepared = [_canonical_loops(simplified, winding, fb, entry["fit"], spans) + (spans,)
+                    for entry, (simplified, winding, spans) in zip(entries, prepared)]
+
+    # ---- phase 4: write --------------------------------------------------
     face_ids: list[int] = []
     n_entries = max(len(entries), 1)
     for ei, entry in enumerate(entries):
@@ -1428,45 +2191,15 @@ def iter_build_brep_faces(w: _Writer, fb: _FaceBuilder, verts: np.ndarray,
             yield (0.92 + 0.08 * (ei / n_entries),
                    f"Writing face {ei + 1}/{n_entries}...")
         fitted = entry["fit"]
-        simplified = entry["simplified"]
-        winding_signs = entry["winding"]
-        entry_spans: dict[tuple[int, int], list[int]] | None = None
-
-        if graph is not None:
-            loops, ok = _fit.boundary_loops(faces, entry["group"])
-            if not (ok and loops):
-                stats.shared_loop_skipped_no_loops += 1
-            if ok and loops:
-                shared_pairs = [graph.simplify_loop(loop, with_spans=True) for loop in loops]
-                shared = [sl for sl, _ in shared_pairs]
-                entry_spans = {}
-                for _, sp in shared_pairs:
-                    entry_spans.update(sp)
-                if not all(len(l) >= 3 for l in shared):
-                    stats.shared_loop_skipped_short += 1
-                if all(len(l) >= 3 for l in shared):
-                    stats.shared_loop_faces += 1
-                    # No `try_collapse_circle_loop` here, deliberately: collapsing
-                    # a round hole in a plane face to two arc edges is a per-FACE
-                    # rewrite that the face on the other side of the ring does
-                    # not do, so the two stop sharing edges and the shell opens.
-                    # The ring's straight edges are shared instead of
-                    # duplicated, at the same file size.
-                    simplified = [(l, None) for l in shared]
-                    if fitted is not None and fitted.kind in ("cylinder", "cone", "torus"):
-                        winding_signs = [
-                            _fit.loop_winding_sign(l, verts, fitted)
-                            for l, _ in simplified]
-                    else:
-                        winding_signs = [1] * len(simplified)
-        if winding_signs is None:
-            winding_signs = [1] * len(simplified)
+        simplified, winding_signs, entry_spans = prepared[ei]
 
         same_sense = True
         if fitted.kind == "plane":
             _orient_plane(fitted, verts, faces, entry["group"])
         elif fitted.kind in ("cylinder", "cone", "sphere", "torus"):
             same_sense = _face_sense(fitted, verts, faces, entry["group"])
+        elif fitted.kind == "bspline" and entry["kind"] == "source":
+            same_sense = _bspline_source_sense(fitted, verts, faces, entry["group"])
         surface_id = _make_surface(w, fitted, fb.scale)
 
         # An untrimmed full cylinder, cone or torus lateral face has exactly two

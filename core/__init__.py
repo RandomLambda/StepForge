@@ -23,6 +23,7 @@ from . import (
     jobs,
     param,
     parser,
+    regions,
     tessellate,
     vsa,
     workers,
@@ -42,6 +43,7 @@ if _needs_reload:
     param = importlib.reload(param)
     vsa = importlib.reload(vsa)
     freeform = importlib.reload(freeform)
+    regions = importlib.reload(regions)
     workers = importlib.reload(workers)
     brep_export = importlib.reload(brep_export)
     parser = importlib.reload(parser)

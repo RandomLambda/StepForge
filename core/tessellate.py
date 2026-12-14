@@ -1576,6 +1576,10 @@ def triangulate_face(surface, bounds, deflection, uv_extent, max_edge=None,
             pts2d, xyz, tris, constrained, edge_map=edge_map, seed_edges=seed_edges,
             edge_ok=edge_ok)
 
+    if edge_ok is not None:
+        _split_boundary_chords(surface, uv, pts2d, xyz, tris, edge_map, constrained,
+                               n_boundary, _chord_dev, BOUNDARY_CHORD_SAG * deflection)
+
     out_tris = [tuple(t) for t in tris
                 if t[0] != t[1] and t[1] != t[2] and t[0] != t[2]]
 
@@ -2438,6 +2442,52 @@ def _unify_repair_3d(pts2d, xyz, tris, constrained, ratio_threshold=6.0,
                                    for e in ((a, b), (b, c), (c, a)))
             bad_final.append((t[0], t[1], t[2], touches_boundary))
     return total_flipped, bad_final, edge_map
+
+
+# An interior edge between two boundary points is split when it is more than this
+# many times the chord tolerance off the surface (grid edges stay near 1, an edge
+# that skips a whole column of grid points is at 2 or more) and also off by more
+# than this share of its own length (0.1: about 45 degrees of a round).
+BOUNDARY_CHORD_SAG = 1.5
+BOUNDARY_CHORD_BEND = 0.1
+
+
+def _split_boundary_chords(surface, uv, pts2d, xyz, tris, edge_map, constrained,
+                           n_boundary, sag, limit):
+    """Give every interior edge that joins two boundary points straight across a
+    bend of the surface a point on the surface at its middle: `sag(i, j)` over
+    `limit` and over `BOUNDARY_CHORD_BEND` times the edge's length.
+
+    Interior points are left out close to the boundary (`_interior_points`).
+    Where that empties a stretch, points of two boundary runs on opposite sides
+    get joined directly: a quarter round beside a cut-out had a flat strip
+    2.3 mm off its 8 mm radius at 1 mm detail. Flatter edges stay: at fine
+    detail many are a few small tolerances off, and a point in each gives the
+    face long thin triangles that the curved export fits worse. Only on
+    surfaces whose parameters are angles and lengths, where the middle of the
+    parameters is the middle of the arc. A face without an edge to split is left
+    as it is."""
+    if not isinstance(surface, (Cylinder, Cone, Sphere, Torus)):
+        return
+    chords = []
+    for e, ts in edge_map.items():
+        if len(ts) != 2 or max(e) >= n_boundary or e in constrained:
+            continue
+        a, b = e
+        off = sag(a, b)
+        if off > limit and off > BOUNDARY_CHORD_BEND * math.dist(xyz[a], xyz[b]):
+            chords.append((a, b))
+    if not chords:
+        return
+    first = len(uv)
+    for a, b in chords:
+        uv.append((0.5 * (uv[a][0] + uv[b][0]), 0.5 * (uv[a][1] + uv[b][1])))
+        pts2d.append((0.5 * (pts2d[a][0] + pts2d[b][0]), 0.5 * (pts2d[a][1] + pts2d[b][1])))
+        xyz.append(surface.eval(*uv[-1]))
+    mesh = _delaunay.Triangulation.from_triangles(pts2d, tris, constrained=constrained)
+    for m in range(first, len(uv)):
+        mesh.insert(m)
+    tris[:] = mesh.triangles()
 
 
 def _relocate_bad_points_3d(uv, pts2d, xyz, tris, constrained, n_boundary,

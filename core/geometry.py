@@ -606,6 +606,7 @@ class BSplineSurface(Surface):
         self.umin, self.umax = self.U[deg_u], self.U[self.nu + 1]
         self.vmin, self.vmax = self.V[deg_v], self.V[self.nv + 1]
         self._grid_cache = None
+        self._closed_uv = None
         # Plain-Python mirror of the control grid and weights for the hot
         # `eval()` loop (see `_basis_funs`).
         self._Pl = [[tuple(self.P[a, b]) for b in range(self.P.shape[1])]
@@ -614,9 +615,50 @@ class BSplineSurface(Surface):
                      for a in range(self.w.shape[0])]
                     if self.w is not None else None)
 
+    def _closed(self):
+        """(closed in u, closed in v): the surface's two opposite edges of the
+        parameter rectangle coincide, as on a full tube or revolved profile.
+        Such a surface wraps like a cylinder (`periodic_u`, `period_u`)."""
+        if self._closed_uv is None:
+            size = float(np.linalg.norm(self.P.reshape(-1, 3).max(axis=0)
+                                        - self.P.reshape(-1, 3).min(axis=0)))
+            tol = 1e-9 * max(size, 1e-9)
+            ts = (0.0, 0.17, 0.5, 0.83, 1.0)
+            cu = all(np.linalg.norm(self.eval(self.umin, self.vmin + t * (self.vmax - self.vmin))
+                                    - self.eval(self.umax, self.vmin + t * (self.vmax - self.vmin))) <= tol
+                     for t in ts)
+            cv = all(np.linalg.norm(self.eval(self.umin + t * (self.umax - self.umin), self.vmin)
+                                    - self.eval(self.umin + t * (self.umax - self.umin), self.vmax)) <= tol
+                     for t in ts)
+            self._closed_uv = (bool(cu), bool(cv))
+        return self._closed_uv
+
+    @property
+    def periodic_u(self):
+        return self._closed()[0]
+
+    @property
+    def periodic_v(self):
+        return self._closed()[1]
+
+    @property
+    def period_u(self):
+        return float(self.umax - self.umin)
+
+    @property
+    def period_v(self):
+        return float(self.vmax - self.vmin)
+
     def eval(self, u, v):
-        u = min(max(u, self.umin), self.umax)
-        v = min(max(v, self.vmin), self.vmax)
+        # Outside the rectangle a surface that is closed in that direction
+        # wraps (the triangulation of a full tube runs over a whole period
+        # that starts anywhere); an open one clamps.
+        if u < self.umin or u > self.umax:
+            u = (self.umin + (u - self.umin) % (self.umax - self.umin)
+                 if self.periodic_u else min(max(u, self.umin), self.umax))
+        if v < self.vmin or v > self.vmax:
+            v = (self.vmin + (v - self.vmin) % (self.vmax - self.vmin)
+                 if self.periodic_v else min(max(v, self.vmin), self.vmax))
         su = _find_span(self.nu, self.pu, u, self.U)
         sv = _find_span(self.nv, self.pv, v, self.V)
         Nu = _basis_funs(su, u, self.pu, self.U)
@@ -680,8 +722,13 @@ class BSplineSurface(Surface):
         for _ in range(iters):
             s = self.eval(u, v)
             r = s - p
-            su_ = (self.eval(u + du, v) - s) / du
-            sv_ = (self.eval(u, v + dv) - s) / dv
+            # `eval` clamps outside an open direction: at its upper end the
+            # difference is taken backwards. Forwards it is zero, and the
+            # point stays on the edge of the surface.
+            hu = -du if u + du > self.umax and not self.periodic_u else du
+            hv = -dv if v + dv > self.vmax and not self.periodic_v else dv
+            su_ = (self.eval(u + hu, v) - s) / hu
+            sv_ = (self.eval(u, v + hv) - s) / hv
             J = np.array([[np.dot(su_, su_), np.dot(su_, sv_)],
                           [np.dot(su_, sv_), np.dot(sv_, sv_)]])
             g = np.array([np.dot(r, su_), np.dot(r, sv_)])
@@ -700,6 +747,56 @@ class BSplineSurface(Surface):
             if abs(delta[0]) < du and abs(delta[1]) < dv:
                 break
         return u, v
+
+    def nearest(self, p, seeds=6, iters=80, stop=0.0):
+        """(u, v) of the surface point nearest `p`, found like `invert` but
+        for the points it misses: Levenberg-Marquardt from several of the
+        best grid seeds, a step taken only if it brings the point closer, so
+        a surface end where the plain Newton step overshoots into the clamp
+        (a revolved profile ending on its rim) does not strand it there.
+        `stop` ends the search once a point within that distance is found
+        (the caller only needs to know the point is that close)."""
+        self.invert(p, iters=1)          # fills the seed grid
+        flat_pts, flat_uv = self._grid_cache[3:]
+        d2 = np.sum((flat_pts - p) ** 2, axis=1)
+        du = (self.umax - self.umin) * 1e-6 + 1e-12
+        dv = (self.vmax - self.vmin) * 1e-6 + 1e-12
+        best_uv, best_d2 = None, float("inf")
+        stop2 = stop * stop
+        for k in np.argsort(d2)[:seeds].tolist():
+            u, v = flat_uv[k]
+            r = self.eval(u, v) - p
+            cur = float(r @ r)
+            lam = 1e-3
+            for _ in range(iters):
+                su_ = (self.eval(min(u + du, self.umax), v) - self.eval(max(u - du, self.umin), v))                     / (min(u + du, self.umax) - max(u - du, self.umin))
+                sv_ = (self.eval(u, min(v + dv, self.vmax)) - self.eval(u, max(v - dv, self.vmin)))                     / (min(v + dv, self.vmax) - max(v - dv, self.vmin))
+                J = np.array([[su_ @ su_, su_ @ sv_], [su_ @ sv_, sv_ @ sv_]])
+                g = np.array([r @ su_, r @ sv_])
+                moved = False
+                for _ in range(12):
+                    try:
+                        delta = np.linalg.solve(J + lam * np.diag(np.diag(J) + 1e-30), -g)
+                    except np.linalg.LinAlgError:
+                        lam *= 10.0
+                        continue
+                    nu_ = min(max(u + delta[0], self.umin), self.umax)
+                    nv_ = min(max(v + delta[1], self.vmin), self.vmax)
+                    rn = self.eval(nu_, nv_) - p
+                    new = float(rn @ rn)
+                    if new < cur:
+                        moved = cur - new > 1e-18 * max(cur, 1e-30)
+                        u, v, r, cur = nu_, nv_, rn, new
+                        lam = max(lam * 0.3, 1e-12)
+                        break
+                    lam *= 10.0
+                if not moved or cur <= stop2:
+                    break
+            if cur < best_d2:
+                best_uv, best_d2 = (u, v), cur
+            if best_d2 <= stop2:
+                break
+        return best_uv
 
     def grid_cells(self, deflection, uv_extent):
         """Base grid for the adaptive tessellation of a fitted patch.

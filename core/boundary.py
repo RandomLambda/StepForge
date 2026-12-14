@@ -19,6 +19,7 @@ merge of points that lie on one circle of that surface.
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 import numpy as np
@@ -31,6 +32,41 @@ from . import fit as _fit
 # boundary/interior sampling-density mismatch handled in
 # `convert._register_edge_hints`.
 CURVED_CHAIN_TIGHTEN = 1.0
+
+# A boundary that turns more than this at one vertex has a corner there: a
+# sampled arc turns by 60 degrees per vertex at most
+# (`geometry.MAX_SEGMENT_ANGLE`).
+CORNER_COS = math.cos(math.radians(75.0))
+
+
+def corners(pts: np.ndarray, tolerance: float) -> list[int]:
+    """Inner points of the polyline `pts` where it turns beyond `CORNER_COS`
+    and which lie further than `tolerance` from the line through their two
+    neighbours. No single smooth curve may run through such a point: the
+    circle through the three points of a V sweeps far outside both faces, and
+    a spline through a zigzag swings across the neighbouring edges."""
+    if len(pts) < 3:
+        return []
+    seg = np.diff(pts, axis=0)
+    length = np.linalg.norm(seg, axis=1)
+    turn = np.einsum("ij,ij->i", seg[:-1], seg[1:]) < CORNER_COS * length[:-1] * length[1:]
+    found = []
+    for i in np.nonzero(turn)[0] + 1:
+        across = pts[i + 1] - pts[i - 1]
+        span = float(np.linalg.norm(across))
+        off = (float(np.linalg.norm(np.cross(seg[i - 1], across))) / span
+               if span > 0.0 else float(length[i - 1]))
+        if off > tolerance:
+            found.append(int(i))
+    return found
+
+
+def _with_corners(chain: list[int], simp: list[int], verts: np.ndarray,
+                  tolerance: float) -> list[int]:
+    """`simp`, a simplification of `chain` with the same ends, plus the
+    `corners` of `chain`."""
+    kept = set(simp) | {chain[i] for i in corners(verts[chain], tolerance)}
+    return [v for v in chain if v in kept]
 
 
 def _dp_mark(pts: np.ndarray, i: int, j: int, keep: list[bool], tol: float):
@@ -147,7 +183,45 @@ def simplify_ring(ring: list[int], verts: np.ndarray, tolerance: float,
     first = simplify_chain(ring[:far + 1], verts, tolerance, arc_fit)
     second = simplify_chain(ring[far:] + [ring[0]], verts, tolerance, arc_fit)
     out = first[:-1] + second[:-1]
-    return out if len(out) >= 3 else list(ring)
+    if len(out) >= 3:
+        return out
+    picks = _ring_picks(ring, verts, arc_fit) if arc_fit is not None else None
+    return picks if picks is not None else list(ring)
+
+
+def _ring_picks(ring: list[int], verts: np.ndarray, arc_fit) -> list[int] | None:
+    """The three vertices of a ring around `arc_fit`'s axis nearest the
+    angles 0, 120 and 240 degrees, in ring order; None if the ring does not
+    wind once around the axis (a torus meridian).
+
+    A rim that is one circle of a cylinder, cone or torus simplifies to
+    nothing, and all its mesh vertices with single-edge arcs between them
+    double on every re-import (the reader samples an arc in two pieces at
+    least). Three vertices are the fewest two faces can share. The angles
+    are taken in a frame fixed by the axis line alone, so both rims of one
+    cylinder pick matching vertices (`brep_export._make_seamed_loop` joins
+    them along the axis) and a re-import picks the same ones again."""
+    if getattr(arc_fit, "kind", None) not in ("cylinder", "cone", "torus"):
+        return None
+    a = np.asarray(arc_fit.axis_dir, dtype=float)
+    k = int(np.argmax(np.abs(a)))
+    if a[k] < 0.0:
+        a = -a
+    o = arc_fit.apex if arc_fit.kind == "cone" else arc_fit.axis_point
+    e1, e2 = _fit._orthonormal_basis(a)
+    d = verts[ring] - o
+    t = np.arctan2(d @ e2, d @ e1)
+    steps = np.diff(np.append(t, t[0]))
+    steps = (steps + np.pi) % (2.0 * np.pi) - np.pi
+    if abs(float(steps.sum())) < np.pi:
+        return None
+    picks = set()
+    for target in (0.0, 2.0 * np.pi / 3.0, 4.0 * np.pi / 3.0):
+        off = np.abs((t - target + np.pi) % (2.0 * np.pi) - np.pi)
+        picks.add(int(np.argmin(off)))
+    if len(picks) < 3:
+        return None
+    return [ring[i] for i in sorted(picks)]
 
 
 class BoundaryGraph:
@@ -164,12 +238,21 @@ class BoundaryGraph:
                  tolerance: float,
                  arc_fits: dict[int, object] | None = None,
                  curved_gids: set | None = None,
-                 curved_factor: float = CURVED_CHAIN_TIGHTEN):
+                 curved_factor: float = CURVED_CHAIN_TIGHTEN,
+                 exact_gids: set | None = None,
+                 exact_tolerance: float | None = None,
+                 corner_tolerance: float | None = None):
         self.verts = verts
         self.tolerance = tolerance
         arc_fits = arc_fits or {}
         self._curved = curved_gids or set()
         self._curved_factor = curved_factor
+        # chains with only these groups around them use `exact_tolerance`
+        self._exact = exact_gids or set()
+        self._exact_tolerance = (tolerance if exact_tolerance is None
+                                 else exact_tolerance)
+        # such a chain also keeps its corners beyond this (`_with_corners`)
+        self._corner_tolerance = corner_tolerance
 
         group_of: dict[int, int] = {}
         for gid, g in enumerate(groups):
@@ -216,6 +299,8 @@ class BoundaryGraph:
         self._chain_of_edge: dict[tuple[int, int], int] = {}
         self._chains: list[list[int]] = []
         self._simplified: list[list[int]] = []
+        # (tolerance, arc_fit, tolerance of its corners or None) per chain
+        self._params: list[tuple[float, object, float | None]] = []
         self._build_chains(arc_fits)
         self._resolve_collisions()
         self._protect_small_faces(faces, groups)
@@ -260,7 +345,8 @@ class BoundaryGraph:
         # back onto it. The further the chord from the surface, the more the
         # trim boundary wanders, which shows up as spikes in a re-imported
         # freeform face.
-        tol = self.tolerance
+        exact = all(g in self._exact for g in lab)
+        tol = self._exact_tolerance if exact else self.tolerance
         if any(g in self._curved for g in lab):
             tol *= self._curved_factor
         arc_fit = None
@@ -269,11 +355,23 @@ class BoundaryGraph:
             if f is not None and getattr(f, "kind", None) in ("cylinder", "cone", "torus"):
                 arc_fit = f
                 break
+        keep_corners = self._corner_tolerance if exact else None
+        self._params.append((tol, arc_fit, keep_corners))
         if closed:
-            simp = simplify_ring(chain[:-1], self.verts, tol, arc_fit)
+            ring = chain[:-1]
+            simp = simplify_ring(ring, self.verts, tol, arc_fit)
+            if simp[0] != ring[0]:
+                # a ring starts anywhere: start the raw chain where the
+                # simplified one does (`_spans_for_chain` walks both from
+                # their first point)
+                k = ring.index(simp[0])
+                ring = ring[k:] + ring[:k]
+                self._chains[cid] = ring + [ring[0]]
             simp = simp + [simp[0]]
         else:
             simp = simplify_chain(chain, self.verts, tol, arc_fit)
+        if keep_corners is not None:
+            simp = _with_corners(self._chains[cid], simp, self.verts, keep_corners)
         self._simplified.append(simp)
 
     def _build_chains(self, arc_fits):
@@ -297,14 +395,41 @@ class BoundaryGraph:
                 seen_edges.add(u)
             self._register(chain, used, arc_fits, closed=True)
 
-    def _resolve_collisions(self):
-        """Un-simplify any two chains that collapsed onto the same vertex pair.
+    def _split_at_middle(self, cid: int) -> list[int] | None:
+        """Chain `cid` simplified as two halves split at its middle raw
+        vertex; None for a ring or a chain of fewer than five points."""
+        chain = self._chains[cid]
+        if chain[0] == chain[-1] or len(chain) < 5:
+            return None
+        tol, arc_fit, keep_corners = self._params[cid]
+        m = len(chain) // 2
+        first = simplify_chain(chain[:m + 1], self.verts, tol, arc_fit)
+        second = simplify_chain(chain[m:], self.verts, tol, arc_fit)
+        if keep_corners is None:
+            return first[:-1] + second
+        return _with_corners(chain, first[:-1] + second, self.verts, keep_corners)
 
-        Two chains can share both endpoints (two ways round a small feature);
-        if both simplify to that single segment they become one `EDGE_CURVE`
-        referenced by four faces instead of two. Falling back to the raw mesh
-        vertices for the colliding chains always resolves it: raw chains are
-        disjoint sequences of real mesh edges."""
+    def _resolve_collisions(self):
+        """Re-simplify any two chains that collapsed onto the same vertex pair.
+
+        Two chains can share both endpoints (two ways round a small feature,
+        the two halves of a round hole); if both simplify to that single
+        segment they become one `EDGE_CURVE` referenced by four faces instead
+        of two. Each colliding chain keeps its middle raw vertex
+        (`_split_at_middle`), which only it owns, so no edge of it can be
+        another chain's; a chain too short to split falls back to its raw
+        mesh vertices, which are disjoint sequences of real mesh edges. All
+        raw vertices would leave every edge a single mesh edge, written as a
+        chord of the hole."""
+        conflicted = self._conflicts()
+        for cid in conflicted:
+            split = self._split_at_middle(cid)
+            self._simplified[cid] = split if split is not None else list(self._chains[cid])
+        for cid in self._conflicts():
+            self._simplified[cid] = list(self._chains[cid])
+        self.collisions = len(conflicted)
+
+    def _conflicts(self) -> set:
         owner: dict[tuple[int, int], int] = {}
         conflicted = set()
         for cid, simp in enumerate(self._simplified):
@@ -324,9 +449,7 @@ class BoundaryGraph:
                     conflicted.add(cid)
                 else:
                     owner[key] = cid
-        for cid in conflicted:
-            self._simplified[cid] = list(self._chains[cid])
-        self.collisions = len(conflicted)
+        return conflicted
 
     def _protect_small_faces(self, faces, groups):
         """Restore raw vertices on the chains of any face that simplification

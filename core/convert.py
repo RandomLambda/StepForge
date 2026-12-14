@@ -23,11 +23,26 @@ class Mesh:
     # to `faces`: carries per-face colours and the source-face attribute.
     face_ids: list[int] = field(default_factory=list)
 
-    def add_triangles(self, verts3d, tris, weld, face_id=0):
+    def add_triangles(self, verts3d, tris, weld, face_id=0, corners=None):
+        """Add one face's triangles, welding vertices that fall in the same
+        grid cell. `corners` (points, file units) are the STEP vertices of
+        the face: where one shares a cell with a point that is none, the
+        cell keeps the vertex position, so a corner lying less than a cell
+        from a sample point of an edge is not moved onto that sample."""
         idx_map = {}
         # Python floats: `round` on a NumPy scalar goes through the array
         # machinery, far slower than on a float, and this runs once per vertex.
-        rows = np.asarray(verts3d, dtype=float).reshape(-1, 3).tolist()
+        arr = np.asarray(verts3d, dtype=float).reshape(-1, 3)
+        rows = arr.tolist()
+        pinned = ()
+        if corners is not None and len(corners) and len(arr):
+            pinned = set()
+            near = 1e-3 / weld
+            for c in corners:
+                d = np.abs(arr - c).max(axis=1)
+                i = int(d.argmin())
+                if d[i] <= near:
+                    pinned.add(i)
         for i, (x, y, z) in enumerate(rows):
             key = (round(x * weld), round(y * weld), round(z * weld))
             gi = self._global.get(key)
@@ -35,6 +50,11 @@ class Mesh:
                 gi = len(self.verts)
                 self.verts.append((x, y, z))
                 self._global[key] = gi
+                if i in pinned:
+                    self._corner.add(gi)
+            elif i in pinned and gi not in self._corner:
+                self.verts[gi] = (x, y, z)
+                self._corner.add(gi)
             idx_map[i] = gi
         for (a, b, c) in tris:
             ia, ib, ic = idx_map[a], idx_map[b], idx_map[c]
@@ -44,6 +64,7 @@ class Mesh:
             self.face_ids.append(int(face_id))
 
     _global: dict = field(default_factory=dict, repr=False)
+    _corner: set = field(default_factory=set, repr=False)
 
 
 def _stitch_boundary_gaps(mesh: Mesh, deflection: float | None = None):
@@ -823,11 +844,13 @@ def face_colours(sf):
 # Source surfaces (for a lossless round trip of unedited faces)
 # ---------------------------------------------------------------------------
 
-def surface_record(surface) -> dict | None:
+def surface_record(surface, points=None) -> dict | None:
     """JSON-safe description of an imported surface in the vocabulary of the
     Curved exporter's fit objects (plane/cylinder/cone/sphere/torus/
     bspline), or None for kinds it cannot write exactly (swept, numeric
-    offset, rational B-spline)."""
+    offset). A rational B-spline carries its weights. A linear extrusion is
+    written as a B-spline surface over the rulings the face's `points` span
+    (twice as far each way), so it needs them."""
     f = getattr(surface, "f", None)
     if isinstance(surface, G.Plane):
         return {"kind": "plane", "origin": f.o.tolist(), "normal": f.z.tolist()}
@@ -846,11 +869,73 @@ def surface_record(surface) -> dict | None:
     if isinstance(surface, G.Torus):
         return {"kind": "torus", "axis_point": f.o.tolist(), "axis_dir": f.z.tolist(),
                 "major_radius": float(surface.R), "minor_radius": float(surface.r)}
-    if isinstance(surface, G.BSplineSurface) and surface.w is None:
-        return {"kind": "bspline", "deg_u": int(surface.pu), "deg_v": int(surface.pv),
-                "ctrl": surface.P.tolist(), "knots_u": surface.U.tolist(),
-                "knots_v": surface.V.tolist()}
+    if isinstance(surface, G.BSplineSurface):
+        rec = {"kind": "bspline", "deg_u": int(surface.pu), "deg_v": int(surface.pv),
+               "ctrl": surface.P.tolist(), "knots_u": surface.U.tolist(),
+               "knots_v": surface.V.tolist()}
+        if surface.w is not None:
+            rec["weights"] = surface.w.tolist()
+        return rec
+    if isinstance(surface, G.SurfaceOfLinearExtrusion):
+        return _extrusion_record(surface, points)
+    if isinstance(surface, G.SurfaceOfRevolution):
+        return _revolution_record(surface)
     return None
+
+
+def _extrusion_record(surface, points) -> dict | None:
+    """A linear extrusion of a B-spline curve as the B-spline surface that is
+    exactly it: the curve's control points in the first row, the same moved
+    along the extrusion vector in the second. Rulings run from before the
+    first of `points` to behind the last, by their span on either side."""
+    c = surface.c
+    if not isinstance(c, G.BSplineCurve) or points is None or not len(points):
+        return None
+    vs = [surface.invert(np.asarray(p, dtype=float))[1] for p in points]
+    lo, hi = min(vs), max(vs)
+    pad = max(hi - lo, 1e-3)
+    lo, hi = lo - pad, hi + pad
+    ctrl = np.stack([c.P + lo * surface.d[None, :], c.P + hi * surface.d[None, :]], axis=1)
+    rec = {"kind": "bspline", "deg_u": int(c.p), "deg_v": 1, "ctrl": ctrl.tolist(),
+           "knots_u": c.U.tolist(), "knots_v": [0.0, 0.0, 1.0, 1.0]}
+    if c.w is not None:
+        rec["weights"] = np.stack([c.w, c.w], axis=1).tolist()
+    return rec
+
+
+_SQRT_HALF = math.sqrt(0.5)
+_CIRCLE_KNOTS = [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0]
+_CIRCLE_WEIGHTS = [1.0, _SQRT_HALF, 1.0, _SQRT_HALF, 1.0, _SQRT_HALF, 1.0, _SQRT_HALF, 1.0]
+
+
+def _revolution_record(surface) -> dict | None:
+    """A revolution of a B-spline curve as the rational B-spline surface that
+    is exactly it: every control point of the profile turns into the nine
+    control points of a full circle about the axis (the rational quadratic
+    circle, weights 1 and sqrt(1/2)), weighted by the profile's own."""
+    c = surface.c
+    if not isinstance(c, G.BSplineCurve):
+        return None
+    o, a = surface.o, surface.a
+    n_prof = len(c.P)
+    ctrl = np.zeros((9, n_prof, 3))
+    weights = np.zeros((9, n_prof))
+    for j in range(n_prof):
+        d = c.P[j] - o
+        h = float(d @ a)
+        r = d - h * a
+        base = o + h * a
+        ar = np.cross(a, r)
+        quarter = [r, r + ar, ar, ar - r, -r, -r - ar, -ar, r - ar]
+        for i in range(8):
+            ctrl[i, j] = base + quarter[i]
+        ctrl[8, j] = base + r
+        wj = 1.0 if c.w is None else float(c.w[j])
+        for i in range(9):
+            weights[i, j] = _CIRCLE_WEIGHTS[i] * wj
+    return {"kind": "bspline", "deg_u": 2, "deg_v": int(c.p), "ctrl": ctrl.tolist(),
+            "knots_u": list(_CIRCLE_KNOTS), "knots_v": c.U.tolist(),
+            "weights": weights.tolist()}
 
 
 def transform_surface_record(rec: dict, matrix=None, scale: float = 1.0) -> dict | None:
@@ -1010,6 +1095,42 @@ def _collect_tessellated(sf, scale):
             sol = Solid(name=name, mesh=mesh, n_faces_in=len(mesh.faces))
             sol._item = int(tfs.id)
             out.append(sol)
+    return out
+
+
+def _face_corners(sf, face_ref):
+    """The STEP vertices of an ADVANCED_FACE: both ends of every edge of its
+    edge loops and the vertex of a vertex loop, as points in file units."""
+    face = sf.get(face_ref)
+    if face is None:
+        return []
+    seen = set()
+    out = []
+    for bref in face.params[1]:
+        b = sf.get(bref)
+        if b is None or len(b.params) < 2:
+            continue
+        loop = sf.get(b.params[1])
+        if loop is None:
+            continue
+        if loop.name == "VERTEX_LOOP":
+            refs = [loop.params[1]]
+        elif loop.name == "EDGE_LOOP":
+            refs = []
+            for oe_ref in loop.params[-1]:
+                oe = sf.get(oe_ref)
+                edge = sf.get(oe.params[3]) if oe is not None and oe.name == "ORIENTED_EDGE" else None
+                if edge is not None and edge.name == "EDGE_CURVE":
+                    refs.extend((edge.params[1], edge.params[2]))
+        else:
+            continue
+        for r in refs:
+            if r in seen:
+                continue
+            seen.add(r)
+            p = T._vertex_point(sf, r)
+            if p is not None:
+                out.append(np.asarray(p, dtype=float))
     return out
 
 
@@ -1721,7 +1842,9 @@ def iter_convert_step(src, deflection: float = 0.05,
                 srf = T.build_surface(sf, face.params[2]) if face is not None else None
             except Exception:  # noqa: BLE001 - an unbuildable surface just has no record
                 srf = None
-            rec = surface_record(srf) if srf is not None and not srf.sense_flip else None
+            rec = None
+            if srf is not None and not srf.sense_flip:
+                rec = surface_record(srf, _face_corners(sf, fref))
             if rec is not None:
                 surf_records[fref] = rec
         T.take_unsupported()   # already reported by the tessellation pass
@@ -1812,7 +1935,8 @@ def iter_convert_step(src, deflection: float = 0.05,
                             debug_log(f"[StepForge] face {fref}: raised an exception, "
                                       f"skipped:\n{traceback.format_exc()}")
                 if verts3d is not None and len(verts3d) and tris:
-                    base.add_triangles(verts3d, tris, weld, face_id=fref)
+                    base.add_triangles(verts3d, tris, weld, face_id=fref,
+                                       corners=_face_corners(sf, fref))
                     if debug:
                         surf_ref = sf.get(fref).params[2]
                         surf = sf.get(surf_ref)

@@ -279,6 +279,11 @@ class _GrowingPointSet:
 
 
 FOLD_TOLERANCE = 0.05   # a triangle this close to edge-on (sine of its tilt) faces neither way
+# A face's triangles turn at most this far from its surface normal: within
+# the export tolerance a plane can lie across its triangles (the wall of a
+# hole in a plate fits the plate's mid-plane to half its thickness).
+FACET_ANGLE_DEG = 30.0
+_FACET_COS = math.cos(math.radians(FACET_ANGLE_DEG))
 PEEL_ROUNDS = 8     # a group gives up at most this many times, then falls apart
 
 
@@ -504,10 +509,13 @@ def merge_coplanar(verts: np.ndarray, faces: Sequence[tuple[int, int, int]],
             pf = _fit_plane(points.trial_points(new_vids))
             if pf.max_err <= tolerance:
                 area_rows = tri_area.trial_points([cand])
-                side = (area_rows @ pf.normal) / np.maximum(
-                    np.linalg.norm(area_rows, axis=1), 1e-300)
+                area_len = np.linalg.norm(area_rows, axis=1)
+                side = (area_rows @ pf.normal) / np.maximum(area_len, 1e-300)
                 if side.min() < -FOLD_TOLERANCE and side.max() > FOLD_TOLERANCE:
                     continue  # folded back over the group -- starts its own group
+                real = area_len > 1e-12 * float(area_len.max())
+                if real.any() and float(np.abs(side[real]).min()) < _FACET_COS:
+                    continue  # across the plane, not on it -- starts its own group
                 changes = _try_add_face(cand)
                 trial_loops, ok = _loops_from_boundary()
                 if not ok:
@@ -599,6 +607,26 @@ class TorusFit:
     major_radius: float = 0.0       # R: main-axis to tube-centre distance
     minor_radius: float = 0.0       # r: tube radius
     max_err: float = 0.0
+
+
+# Facet normals that keep one angle with a direction, to this much (rms), are a
+# cone's (or cylinder's) about that axis.
+CONE_SPREAD_DEG = 3.0
+
+# How far the tube of a torus must clear the axis, as a share of its radius.
+RING_CLEARANCE = 1e-3
+
+
+def ring_torus(major: float, minor: float) -> bool:
+    """Whether a torus of these radii is a ring: its tube (radius `minor`)
+    clears the axis, `major` > `minor`. A spindle torus (`major` <= `minor`)
+    crosses itself at the axis, where (u, v) have no meaning, and a face
+    that comes near that point does not survive a reader: OCCT turns one
+    into a dome across the slot it should line, or rejects it outright
+    (`major` = 0 is a sphere, which STEP's TOROIDAL_SURFACE does not allow).
+    A patch of a flat blend, a slot wall or a corner fits one within the
+    tolerance all the same, because the tube is so wide."""
+    return minor > 0.0 and major - minor >= RING_CLEARANCE * minor
 
 
 def _orthonormal_basis(axis_dir: np.ndarray):
@@ -714,6 +742,11 @@ def _fit_cone_given_axis(pts: np.ndarray, axis_dir: np.ndarray) -> ConeFit:
     expected_r = np.abs(r0 + k * ax_comp_scalar)
     err = np.abs(dist - expected_r)
     semi_angle = math.atan(k)
+    # A cone's axis points from the apex into the surface (its normals depend
+    # on it), while `axis_dir` comes in with either sign: r0 < 0 means the
+    # radius shrinks along it.
+    if r0 < 0:
+        axis_dir = -axis_dir
     return ConeFit(apex=apex, axis_dir=axis_dir, semi_angle=semi_angle,
                     max_err=float(err.max()))
 
@@ -740,7 +773,7 @@ def _fit_torus_given_axis(pts: np.ndarray, axis_dir: np.ndarray) -> TorusFit:
     if fitres is None:
         return TorusFit(axis_point=p0, axis_dir=axis_dir, max_err=float("inf"))
     major_r, w_center, minor_r, _ = fitres
-    if major_r <= 1e-9 or minor_r <= 1e-9:
+    if major_r <= 1e-9 or minor_r <= 1e-9 or not ring_torus(major_r, minor_r):
         return TorusFit(axis_point=p0, axis_dir=axis_dir, max_err=float("inf"))
     axis_point = p0 + w_center * axis_dir
     d = np.sqrt((rho - major_r) ** 2 + (w - w_center) ** 2)
@@ -820,6 +853,15 @@ def fit_patch(verts: np.ndarray, faces: Sequence[tuple[int, int, int]],
         best_cone = min(cone_candidates, key=lambda c: c.max_err)
         if best_cone.max_err <= tolerance:
             return best_cone
+        # Unevenly spaced facets tilt those axes, and a cone's apex term does
+        # not forgive it. Every facet of a cone makes one angle with its axis,
+        # so the axis is where the normals vary least.
+        spread = normals - normals.mean(axis=0)
+        var, vec = np.linalg.eigh(spread.T @ spread)
+        if var[0] <= len(normals) * math.sin(math.radians(CONE_SPREAD_DEG)) ** 2:
+            cone = _fit_cone_given_axis(pts, vec[:, 0])
+            if cone.max_err <= tolerance:
+                return cone
 
         sphere = _fit_sphere(pts)
         if sphere.max_err <= tolerance and sphere.radius > 0:

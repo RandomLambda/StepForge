@@ -119,6 +119,13 @@ LADDER_STALL = 1.01
 # mesh -- is fitted from exactly the points it always was.
 LARGE_FACET_RATIO = 2.0
 
+# A triangle that hangs on a region by one edge and narrows to its apex by less
+# than this many degrees is a spike. The outline of the region runs out to the
+# apex and back along the same line, and a reader's wire check calls that a
+# self-intersection; the tolerance never sees it, since the spike is as long as
+# the region is wide. Such a triangle is not part of the region (`peel_spikes`).
+SPIKE_ANGLE_DEG = 10.0
+
 # Extra points on large facets are laid out at the spacing that would give a
 # region about this many points if it were covered by them entirely, never
 # finer than the tolerance. A control net of ~250 points has about ten knot
@@ -202,6 +209,43 @@ def _would_pinch(bdeg, faces, f) -> bool:
     region cannot be repaired, only discarded and subdivided, so it is checked
     during growth."""
     return any(bdeg.get(v, 0) > 2 for v in faces[f])
+
+
+def peel_spikes(verts, faces, region):
+    """`region` without its spikes: the triangles that hang on it by one edge
+    and narrow to their apex by less than `SPIKE_ANGLE_DEG`, one after the
+    other (the triangle behind a spike can then be one). They stay with the
+    caller's leftover triangles, whose flat fallback writes them as faces of
+    their own. Keeps the order of `region`."""
+    cos_min = math.cos(math.radians(SPIKE_ANGLE_DEG))
+    holders: dict[tuple[int, int], list[int]] = {}
+    for f in region:
+        a, b, c = faces[f]
+        for u, v in ((a, b), (b, c), (c, a)):
+            holders.setdefault((u, v) if u < v else (v, u), []).append(f)
+    alive = set(region)
+    stack = list(region)
+    while stack:
+        f = stack.pop()
+        if f not in alive:
+            continue
+        a, b, c = faces[f]
+        keys = [(u, v) if u < v else (v, u) for u, v in ((a, b), (b, c), (c, a))]
+        outer = [k for k in keys if len(holders[k]) == 1]
+        if len(outer) != 2:
+            continue
+        apex = (set(outer[0]) & set(outer[1])).pop()
+        p = (set(outer[0]) - {apex}).pop()
+        q = (set(outer[1]) - {apex}).pop()
+        u, w = verts[p] - verts[apex], verts[q] - verts[apex]
+        if float(u @ w) <= cos_min * float(np.linalg.norm(u) * np.linalg.norm(w)):
+            continue
+        alive.discard(f)
+        for k in keys:
+            holders[k].remove(f)
+            if len(holders[k]) == 1:
+                stack.append(holders[k][0])
+    return [f for f in region if f in alive]
 
 
 def _absorb_enclosed(faces, adj, region, region_set, claimed, max_absorb):
@@ -875,6 +919,9 @@ def fit_freeform_regions(verts, faces, leftover: Sequence[int], tolerance: float
     misses: list[float] = []
     while work:
         region = work.popleft()
+        whole = len(region)
+        region = peel_spikes(verts, faces, region)
+        done_tris += whole - len(region)
         fitted, info, best_err = fit_region(verts, faces, region, tolerance)
         if best_err != float("inf") and fitted is None:
             misses.append(best_err)
